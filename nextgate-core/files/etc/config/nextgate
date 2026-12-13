@@ -1,0 +1,135 @@
+# nextgate 默认配置
+#
+# ===============================================================
+# 为什么由 nextgate-dp 包独家提供这份文件
+# ===============================================================
+# three 个包（dp / wan / dpi）共享同一个 UCI package "nextgate"。
+# 如果各包各带一份**部分**配置，装包顺序会决定谁的版本生效：
+#   - 先装 dp 再装 wan → 用的是 wan 的（缺 datapath 段）
+#   - 反过来 → 缺 global/lb 段
+# 新鲜安装必然缺 section，而缺段的表现是"功能默认关闭"，
+# 用户配了才发现不生效。
+#
+# 所以：**dp 独家携带完整配置**（它是所有包的基础依赖，
+# 装 wan/dpi 一定连带装 dp），wan/dpi 不再装配置。
+#
+# 各 section 的归属（供维护参考）：
+#   system / datapath            → nextgate-dp
+#   global / lb / probe / policy → nextgate-wan
+#   recognition / adblock        → nextgate-dpi
+#
+# 代码对缺失的 section 都有默认值，所以只装 dp 也能正常启动。
+
+# ---------------------------------------------------------------
+# 基础（nextgate-dp）
+# ---------------------------------------------------------------
+config system 'system'
+	option log_level 'info'
+
+config datapath 'datapath'
+	# 数据面总开关。0 = 直通（不加载 BPF），排障用
+	option enabled '1'
+	# 挂载的 LAN 设备。留空 = 自动检测网桥
+	option ifname ''
+
+# ---------------------------------------------------------------
+# 多 WAN（nextgate-wan）
+# ---------------------------------------------------------------
+config global 'global'
+	# 自动故障切换总开关。**默认开启**（2026-11-18 起）。
+	#
+	# 开启后：主线路确认不可用（DEAD）时，自动把默认流量改到可用备线；
+	# 主线恢复并**持续健康 10 秒**后才切回（防抖动）。
+	#
+	# 为什么可以从"默认关"改成"默认开"：
+	#   曾担心单 WAN 用户会遭遇随机断线，但真机验证表明
+	#   —— 只有一条可用 WAN 时，没有可切目标，**根本不会切换**：
+	#      default_outbound 保持原值（不会变成 0 而绕过策略）、
+	#      switch_count 不增长、死链路路由由 probe 照常摘除/恢复。
+	#   多 WAN 下只在链路确实 DEAD（丢包 ≥30% 或 carrier 掉）才切换，
+	#   DEGRADED（质量下降）**不触发**切换，避免误切。
+	#
+	# 需要关闭时：
+	#   uci set nextgate.global.autofailover=0 && uci commit nextgate
+	#   /etc/init.d/nextgate-wan restart
+	option autofailover '1'
+
+config lb 'lb'
+	option enabled '0'
+	option group '1'
+	option mode 'src_dst_port'
+
+config probe 'probe'
+	option icmp_interval_ms '1000'
+	option dns_interval_ms '5000'
+	option timeout_ms '2000'
+	option warmup '5'
+	option loss_active_pct '30'
+	option loss_degraded_pct '10'
+	option rtt_active_ms '2000'
+	option rtt_degraded_ms '500'
+	option dns_target '223.5.5.5'
+
+# ---------------------------------------------------------------
+# 应用识别（nextgate-dpi）
+# ---------------------------------------------------------------
+config recognition 'recognition'
+	# 数据面 TLS SNI 解析（TCP 443 单包内提取域名）
+	# 开销：每连接一次定长 skb 拷贝。关掉后 sni_hits 恒为 0。
+	option sni_enabled '1'
+
+	# nDPI 完整包采样（每组 16 包送用户态做流重组）
+	# 开销：每包一次 ringbuf 写入 + 用户态处理，三项里最重。
+	# 关掉后应用识别基本失效，但转发/分流/阻断完全不受影响。
+	option ndpi_enabled '1'
+
+	# AF_PACKET 用户态旁路采样（绕过 TC skb 线性区，能拿到完整
+	# ClientHello）。开销：每包一次内核→用户态拷贝。
+	# 关掉后退回 TC 路径，识别率显著下降但功能仍可用。
+	# 无 CAP_NET_RAW 时本项自动失效（只记日志）。
+	option afpkt_enabled '1'
+
+	# 实时追踪日志（排障用，默认关）
+	option ident_trace '0'
+
+	# 连接级执行（2026-12-08 提为主执行路径，默认开）
+	#
+	# 为什么它是主路径而不是 eBPF 的 app_verdict：
+	#   1. verifier 预算：主程序已用 69.5%（694,552/1,000,000），
+	#      任何新增查表都会撞上限；本路径用 nft，零预算成本。
+	#   2. 匹配精度：app_verdict 依赖 app_map（按 IP 学习），
+	#      共享 CDN IP 上归属会漂移（实测 112.46.50.13 先被识别成
+	#      哔哩哔哩、后变成字节跳动）→ 同一应用时拦时漏。
+	#      本路径用 conn_app（五元组），逐连接记录，不受其他连接影响。
+	#   3. 覆盖面：TCP/UDP/QUIC 全支持；app_verdict 对 QUIC 无效。
+	#
+	# 关掉后回到"仅 eBPF app_verdict"的执行方式（覆盖不全，共享 IP 会漏）。
+	option conn_enforce '1'
+
+	# 终端未登记（group=0）时是否按默认组执行管控规则（默认开）
+	option conn_enforce_group0 '1'
+
+config adblock 'adblock'
+	# 广告/追踪拦截。默认关闭 —— 与识别开关的取舍不同：
+	# 误拦可能连带影响正常业务（同 IP 多域名），
+	# 需要用户确认域名库后再开。
+	option enabled '0'
+	option sinkhole_ip '0.0.0.0'
+
+# 连接级出口归属（nextgate-wan 提供实现）
+#
+# enabled=0 默认关闭：该功能尚未完成生产验收（A22-3 为已知能力边界）。
+# 打开前请先确认：A21-3 路由结果、DNAT 双向、worker 纳管、flow offload 排除策略。
+config connattr 'connattr'
+	option enabled '0'
+	option landev 'br-lan'
+	option size '65536'
+	option grace '30s'
+	option timeout '2h'
+	option hwm '80'
+	option lwm '60'
+	option confirm '5'
+	option drain_timeout '60'
+	option watchdog_stale '15'
+	option watchdog_fail_timeout '20'
+	option watchdog_confirm '5'

@@ -1,0 +1,180 @@
+#!/bin/sh
+# ng-blockstats —— 拦截计数持久化（今日 / 累计，含 5 个来源维度）
+#
+# ===============================================================
+# 为什么需要
+# ===============================================================
+# 数据面的 pkts_blocked 是**内存计数器**：重启归零，只反映"本次开机以来"。
+# 用户在拦截视图想知道的两件事它都答不了：
+#   · 今天一共拦了多少？
+#   · 装机以来总共拦了多少？
+# 而且这两件事必须**可信** —— 不能因为采集中断/重启就跳变或清零。
+#
+# ===============================================================
+# 存储格式：扁平 key=value（不是 JSON）
+# ===============================================================
+# 刻意不用 JSON：这个文件要被 C 侧（ubus 方法）读取并原样返回，
+# C 里没有 JSON 解析器，也不该为此引入一个。扁平格式一行一个数字，
+# C 侧 strtoull 即可，shell 侧读写也都是纯文本操作。
+#
+# 文件：/usr/data/nextgate/blockstats.state
+#
+#   date=2026-12-10                 # today 所属日期
+#   updated=<epoch>                 # 最后累计时间
+#   today.total=.. / today.sni=.. / ...
+#   cumulative.total=.. / ...
+#   last.total=.. / last.sni=.. ... # 上次采到的原始计数器（算增量用）
+#
+# ===============================================================
+# 增量算法（关键：两条异常路径）
+# ===============================================================
+#   delta = raw - last
+#   · delta < 0 → **重启**（数据面计数归零），令 delta = 0，
+#     并把 last 更新为当前 raw（否则下一次会得到一个巨大的假增量）
+#   · 日期变化 → today 清零后重算，cumulative 继续累加
+# 两条都是"看起来像故障、实际是正常"的路径，必须显式处理，
+# 否则会出现"今天拦了 40 亿条"这种离谱数字。
+#
+# ===============================================================
+# 用法
+# ===============================================================
+#   ng-blockstats accumulate   累加一次（供 sampler 每分钟调用）
+#   ng-blockstats show         输出状态文件内容（排障用）
+#   ng-blockstats reset        清零（仅调试用，会写日志）
+# ===============================================================
+set -u
+
+STATE_DIR="${NG_BLOCKSTATS_DIR:-/usr/data/nextgate}"
+STATE="$STATE_DIR/blockstats.state"
+# 原始计数器来源（测试可覆盖成固定字符串，格式：total sni endpoint app_verdict verdict ratelimit）
+RAW_CMD="${NG_BLOCKSTATS_RAW:-}"
+
+SRC_FIELDS="sni endpoint app_verdict verdict ratelimit"
+
+log() { logger -t ng-blockstats "$*" 2>/dev/null || true; }
+
+read_raw()
+{
+	if [ -n "$RAW_CMD" ]; then
+		printf '%s\n' "$RAW_CMD"
+		return 0
+	fi
+
+	_out=$(ubus -t 3 call nextgate.datapath status 2>/dev/null) || return 1
+	[ -n "$_out" ] || return 1
+
+	_total=$(printf '%s' "$_out" | jsonfilter -e '@.stats.blocked' 2>/dev/null)
+	[ -n "$_total" ] || _total=$(printf '%s' "$_out" | jsonfilter -e '@.stats.pkts_blocked' 2>/dev/null)
+	[ -n "$_total" ] || _total=0
+
+	_v=""
+	for _f in $SRC_FIELDS; do
+		_n=$(printf '%s' "$_out" | jsonfilter -e "@.stats.blocked_src.$_f" 2>/dev/null)
+		[ -n "$_n" ] || _n=0
+		_v="$_v $_n"
+	done
+	printf '%s%s\n' "$_total" "$_v"
+}
+
+st_get() { grep -m1 "^$1=" "$STATE" 2>/dev/null | cut -d= -f2-; }
+
+st_int() { _x=$(st_get "$1"); case "$_x" in ''|*[!0-9]*) echo 0 ;; *) echo "$_x" ;; esac; }
+
+today_date() { date +%Y-%m-%d; }
+
+cmd_accumulate()
+{
+	raw=$(read_raw) || { log "读取数据面计数失败，跳过本次累计"; return 1; }
+	set -- $raw
+	[ $# -ge 6 ] || { log "原始计数器字段不足（$#），跳过"; return 1; }
+
+	r_total=$1; r_sni=$2; r_endpoint=$3; r_app=$4; r_verd=$5; r_rate=$6
+	now=$(date +%s)
+	day=$(today_date)
+
+	mkdir -p "$STATE_DIR" 2>/dev/null
+
+	o_day=$(st_get date); [ -n "$o_day" ] || o_day="$day"
+	t_total=$(st_int today.total); t_sni=$(st_int today.sni)
+	t_endp=$(st_int today.endpoint); t_app=$(st_int today.app_verdict)
+	t_verd=$(st_int today.verdict); t_rate=$(st_int today.ratelimit)
+	c_total=$(st_int cumulative.total); c_sni=$(st_int cumulative.sni)
+	c_endp=$(st_int cumulative.endpoint); c_app=$(st_int cumulative.app_verdict)
+	c_verd=$(st_int cumulative.verdict); c_rate=$(st_int cumulative.ratelimit)
+	l_total=$(st_int last.total); l_sni=$(st_int last.sni)
+	l_endp=$(st_int last.endpoint); l_app=$(st_int last.app_verdict)
+	l_verd=$(st_int last.verdict); l_rate=$(st_int last.ratelimit)
+
+	if [ "$o_day" != "$day" ]; then
+		log "跨日（$o_day → $day）：今日计数清零，累计继续"
+		t_total=0; t_sni=0; t_endp=0; t_app=0; t_verd=0; t_rate=0
+	fi
+
+	d_total=$((r_total - l_total)); [ "$d_total" -lt 0 ] && d_total=0
+	d_sni=$((r_sni - l_sni));       [ "$d_sni" -lt 0 ] && d_sni=0
+	d_endp=$((r_endpoint - l_endp)); [ "$d_endp" -lt 0 ] && d_endp=0
+	d_app=$((r_app - l_app));       [ "$d_app" -lt 0 ] && d_app=0
+	d_verd=$((r_verd - l_verd));    [ "$d_verd" -lt 0 ] && d_verd=0
+	d_rate=$((r_rate - l_rate));    [ "$d_rate" -lt 0 ] && d_rate=0
+
+	t_total=$((t_total + d_total)); t_sni=$((t_sni + d_sni))
+	t_endp=$((t_endp + d_endp));    t_app=$((t_app + d_app))
+	t_verd=$((t_verd + d_verd));    t_rate=$((t_rate + d_rate))
+	c_total=$((c_total + d_total)); c_sni=$((c_sni + d_sni))
+	c_endp=$((c_endp + d_endp));    c_app=$((c_app + d_app))
+	c_verd=$((c_verd + d_verd));    c_rate=$((c_rate + d_rate))
+
+	tmp="$STATE.tmp.$$"
+	{
+		echo "date=$day"
+		echo "updated=$now"
+		echo "today.total=$t_total"
+		echo "today.sni=$t_sni"
+		echo "today.endpoint=$t_endp"
+		echo "today.app_verdict=$t_app"
+		echo "today.verdict=$t_verd"
+		echo "today.ratelimit=$t_rate"
+		echo "cumulative.total=$c_total"
+		echo "cumulative.sni=$c_sni"
+		echo "cumulative.endpoint=$c_endp"
+		echo "cumulative.app_verdict=$c_app"
+		echo "cumulative.verdict=$c_verd"
+		echo "cumulative.ratelimit=$c_rate"
+		echo "last.total=$r_total"
+		echo "last.sni=$r_sni"
+		echo "last.endpoint=$r_endpoint"
+		echo "last.app_verdict=$r_app"
+		echo "last.verdict=$r_verd"
+		echo "last.ratelimit=$r_rate"
+	} > "$tmp" || { rm -f "$tmp"; log "写状态失败"; return 1; }
+	mv -f "$tmp" "$STATE" || { rm -f "$tmp"; log "提交状态失败"; return 1; }
+	return 0
+}
+
+cmd_show()
+{
+	if [ -f "$STATE" ]; then
+		cat "$STATE"
+	else
+		echo "date=$(today_date)"
+		echo "updated=0"
+		echo "today.total=0"
+		echo "cumulative.total=0"
+	fi
+}
+
+cmd_reset()
+{
+	log "手动清零拦截计数（调试）"
+	rm -f "$STATE"
+}
+
+case "${1:-}" in
+accumulate) shift; cmd_accumulate ;;
+show)       shift; cmd_show ;;
+reset)      shift; cmd_reset ;;
+*)
+	echo "用法: $0 <accumulate|show|reset>" >&2
+	exit 1
+	;;
+esac

@@ -1,0 +1,44 @@
+#!/bin/sh /etc/rc.common
+# ng-ad-catalog —— 广告库自动检查更新（2026-12-01）
+#
+# 行为：若 UCI nextgate.adblock.catalog_url 已配置，则每 catalog_interval 秒
+# 执行一次 ng-ad-catalog-check（默认 86400 = 每天）。
+# 未配置时**不启动**（不偷偷联网）。
+START=95
+STOP=10
+
+start() {
+	local url interval
+
+	url=$(uci -q get nextgate.adblock.catalog_url 2>/dev/null)
+	if [ -z "${url:-}" ]; then
+		logger -t ng-ad-catalog "未配置 catalog_url，自动检查不启动"
+		return 0
+	fi
+
+	interval=$(uci -q get nextgate.adblock.catalog_interval 2>/dev/null)
+	case "${interval:-}" in
+		''|*[!0-9]*) interval=86400 ;;
+	esac
+	[ "$interval" -ge 3600 ] || interval=3600
+
+	# 启动先跑一次（部署后立刻校准），再按周期循环
+	(
+		ng-ad-catalog-check
+		while :; do
+			sleep "$interval"
+			ng-ad-catalog-check
+		done
+	) &
+	logger -t ng-ad-catalog "自动检查已启动（interval=${interval}s, manifest=$url）"
+}
+
+stop() {
+	local pid
+
+	pid=$(pgrep -f "ng-ad-catalog-check" 2>/dev/null)
+	[ -n "$pid" ] && kill $pid 2>/dev/null
+	pid=$(pgrep -f "ng-ad-catalog.*sleep" 2>/dev/null)
+	[ -n "$pid" ] && kill $pid 2>/dev/null
+	return 0
+}

@@ -1,0 +1,124 @@
+#!/bin/sh
+# ng-connlimit —— 每终端连接数限制（2026-12-04）
+# ===============================================================
+# 为什么不用 nft 的 `ct count`：
+#   实测本内核不支持（`ct count over N` 返回 ENOENT，
+#   缺 nf_conntrack_counting/nft_ct 的计数能力）。
+#
+# 所以退化为"用户态周期统计 + nft 集合封禁新连接"：
+#   1) 每 10s 读 /proc/net/nf_conntrack，按**原始方向 src** 统计每客户端连接数；
+#   2) 超限的客户端 IP 放进 nft 集合 limited4（带 60s 超时，自动过期）；
+#   3) forward 链对 `ip saddr @limited4 ct state new` 丢弃 ——
+#      只挡**新连接**，已建立的不受影响（避免误伤正在用的业务）。
+#
+# 性能：统计是纯用户态读 proc + awk（10s 一次，165~数千行，毫秒级）；
+#       数据面只多一条集合查找（hash），~50ns/包。
+# ===============================================================
+set -u
+
+TBL=nextgate_connlimit
+INTERVAL="${NG_CONNLIMIT_INTERVAL:-10}"
+
+nft_ready=0
+
+setup_nft() {
+    [ "$nft_ready" = 1 ] && return 0
+
+    # 用临时文件而不是 heredoc：实测在函数内的 `nft -f -` 会静默不生效
+    # （返回 0 但表没建出来）。写文件再 -f 稳定可复现。
+    _f="/tmp/.ngcl_$$.nft"
+    cat > "$_f" <<EOF
+table inet $TBL {
+  set limited4 {
+    type ipv4_addr
+    flags timeout
+    timeout 60s
+    size 4096
+  }
+  chain fwdchain {
+    type filter hook forward priority filter; policy accept;
+    ip saddr @limited4 ct state new counter drop
+  }
+}
+EOF
+    nft delete table inet "$TBL" 2>/dev/null
+    nft -f "$_f" 2>/dev/null
+    _rc=$?
+    rm -f "$_f"
+    [ "$_rc" -eq 0 ] && nft_ready=1
+    return 0
+}
+
+teardown_nft() {
+    nft delete table inet "$TBL" 2>/dev/null
+    nft_ready=0
+}
+
+main_loop() {
+    while :; do
+        enabled=$(uci -q get nextgate.connlimit.enabled || echo 0)
+        maxc=$(uci -q get nextgate.connlimit.max_conn || echo 200)
+        case "$maxc" in ''|*[!0-9]*) maxc=200 ;; esac
+
+        if [ "$enabled" != "1" ]; then
+            [ "$nft_ready" = 1 ] && teardown_nft
+            sleep "$INTERVAL"
+            continue
+        fi
+
+        setup_nft
+        [ "$nft_ready" = 1 ] || { sleep "$INTERVAL"; continue; }
+
+        # 统计：取每行**第一个** src=（原始方向）
+        over=$(awk -v max="$maxc" '
+            /^ipv4/ {
+                for (i = 1; i <= NF; i++) {
+                    if ($i ~ /^src=/) {
+                        ip = substr($i, 5)
+                        cnt[ip]++
+                        break
+                    }
+                }
+            }
+            END {
+                for (ip in cnt)
+                    if (cnt[ip] > max) print ip
+            }
+        ' /proc/net/nf_conntrack 2>/dev/null)
+
+        # 只处理 **LAN 网段**的客户端。
+        # 不能硬编码 192.168.*：路由器自身的 WAN 地址也可能是 192.168.*，
+        # 实测会把网关/上游一起封掉。前缀从 br-lan 的实际地址取。
+        lanpfx=$(ip -4 addr show br-lan 2>/dev/null | \
+                  awk '/inet /{print $2}' | head -1)
+        lan3=$(echo "${lanpfx:-0.0.0.0/0}" | cut -d/ -f1 | cut -d. -f1-3)
+
+        _f="/tmp/.ngcl_set_$$.nft"
+        echo "flush set inet $TBL limited4" > "$_f"
+        for ip in $over; do
+            case "$ip" in
+                "$lan3".*) echo "add element inet $TBL limited4 { $ip }" >> "$_f" ;;
+            esac
+        done
+        nft -f "$_f" 2>/dev/null
+        rm -f "$_f"
+
+        sleep "$INTERVAL"
+    done
+}
+
+case "${1:-}" in
+    --once)
+        enabled=$(uci -q get nextgate.connlimit.enabled || echo 0)
+        maxc=$(uci -q get nextgate.connlimit.max_conn || echo 200)
+        echo "enabled=$enabled max=$maxc"
+        awk -v max="$maxc" '
+            /^ipv4/ { for (i=1;i<=NF;i++) if ($i ~ /^src=/) { ip=substr($i,5); cnt[ip]++; break } }
+            END { for (ip in cnt) if (cnt[ip] > max) printf "  超限 %s: %d\n", ip, cnt[ip] }
+        ' /proc/net/nf_conntrack
+        ;;
+    --stop)
+        teardown_nft; echo "stopped" ;;
+    *)
+        main_loop ;;
+esac

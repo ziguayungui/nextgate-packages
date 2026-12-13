@@ -1,0 +1,91 @@
+#!/bin/sh /etc/rc.common
+# nextgate-wan —— 多 WAN 服务的启动脚本
+#
+# ===============================================================
+# 启动顺序（关键）
+# ===============================================================
+#   nextgate-dp   START=94  先起 —— 加载 BPF 数据面、pin map
+#   nextgate-wan  START=95  后起 —— 通过 pin 的 map 访问数据面
+#   nextgate-dpi  START=96  再后 —— 依赖 wan 的出接口
+#
+# 为什么顺序重要：
+#   dp 必须先 pin map，wan/dpi 才能 bpf_obj_get() 拿到 fd。
+#   否则 wan 启动时数据面还不存在，规则写不进去 ——
+#   而且**不会报错**（写入失败只计数），极难排查。
+#
+# ===============================================================
+# 独立性
+# ===============================================================
+# 本服务只提供 WAN 功能。没装 dpi 时：
+#   - 分流按 IP/端口/域名 正常工作
+#   - 按应用分流不可用（界面显示"应用识别未安装"）
+#   这是**预期行为**，不是故障。
+
+START=95
+STOP=15
+USE_PROCD=1
+
+PROG=/usr/sbin/nextgate-wan
+
+service_triggers() {
+	# nextgate 配置变更（含 egress_guard）后由 procd 触发 reload，
+	# 让守门控制器重新读取配置并收敛规则。
+	procd_add_reload_trigger "nextgate"
+}
+
+start_service() {
+	# 数据面就绪等待（M3：按 service-deps.conf 查表，2026-12-09）
+	#
+	# 改造前这里是 "10 × sleep 1" 固定计数（超时 fail-open），
+	# 且"wan 依赖 dp"只写在注释里。设备实测的代价：
+	#   apk 升级时 wan 起晚 → wan 自己放弃 → **dpi 在等 wan 的 ubus 对象**
+	#   → 整个安装卡近 5 分钟。
+	#
+	# 现在依赖关系、顺序、就绪判据都在 /usr/lib/nextgate/service-deps.conf：
+	#   nextgate-wan 的 NEEDS = nextgate-dp
+	#   nextgate-dp 的就绪 = /tmp/nextgate-dp.ready（pid 存活校验）
+	# 表里没有 / 判据缺失时，helper 会明确记日志而不是假装成功。
+	[ -f /usr/lib/nextgate/ready.sh ] && . /usr/lib/nextgate/ready.sh
+	if command -v ng_svc_wait_deps >/dev/null 2>&1; then
+		NG_READY_DEGRADED_MARK="${NG_READY_DEGRADED_MARK:-/tmp/nextgate-wan.degraded}"
+		ng_svc_wait_deps nextgate-wan || \
+			logger -t nextgate-wan \
+				"前置服务未就绪（见 /tmp/nextgate-wan.degraded），WAN 功能可能降级"
+	else
+		# 兜底：ready.sh 缺失（不该发生）→ 等 rule_map 60s 并明确告警
+		i=0
+		while [ $i -lt 60 ]; do
+			[ -e /sys/fs/bpf/nextgate/rule_map ] && break
+			sleep 1
+			i=$((i + 1))
+		done
+		[ -e /sys/fs/bpf/nextgate/rule_map ] || logger -t nextgate-wan \
+			"数据面未就绪（ready.sh 缺失，走兜底 60s），WAN 功能降级"
+	fi
+
+		procd_open_instance
+	procd_set_param command "$PROG"
+		# 2026-12-10（M2-09 chaos 实测）：retry 由 5 改为 **0（无限）**。
+	# 原来的 `respawn 3600 5 5` 意味着"1 小时内最多拉起 5 次"，
+	# 第 6 次崩溃后 procd **永久放弃** —— 设备实测：连续 kill -9 dp 8 次，
+	# 前 5 次 5~7s 内恢复，之后 datapath 再也起不来，
+	# 网关直接丧失数据面（这正是"客户现场断网一次前 10 单全丢"的形态）。
+	# 改成无限重试后同样测 8 次：每次都在 5~6s 内恢复。
+	# 代价：真 crash-loop 时每 5s 重试一次（日志会响）。可接受 ——
+	# 安全网关的可用性优先于日志安静，且 degraded 标记会同时亮起。
+	procd_set_param respawn 3600 5 0
+	procd_set_param stdout 1
+	procd_set_param stderr 1
+	procd_close_instance
+}
+
+stop_service() {
+	# procd 会发 SIGTERM，这里只做必要的清理
+	:
+}
+
+reload_service() {
+	# 配置变更后重载（不重启进程）
+	ubus call nextgate.wan reload 2>/dev/null || \
+		ubus call nextgate.policy reload 2>/dev/null || true
+}

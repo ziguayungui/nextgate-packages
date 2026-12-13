@@ -1,0 +1,323 @@
+#!/bin/sh
+# nextgate-cli —— 应急操作工具（保险丝）
+#
+# 与 ngtool 的分工
+# ----------------
+#   ngtool       日常操作：查状态、加规则、看统计（**唯一必达交互面**）
+#   nextgate-cli 应急操作：出问题时"一键恢复正常"
+#
+# 为什么必须单独一个工具，而不是给 ngtool 加几个子命令
+# ---------------------------------------------------
+# 应急场景的特点：
+#   1. 网络可能已经不通（配错策略把自己锁在外面）
+#   2. 用户可能记不住复杂语法
+#   3. 必须**立即、无条件**生效，不能因为某条规则解析失败就整批放弃
+#
+# 所以这里的命令都是"少参数、无依赖、失败也继续"的风格。
+# 放在 /usr/sbin 而不是 /usr/bin，保证即使 PATH 被改也能用绝对路径调到。
+#
+# 最重要的场景：误配置把管理终端也拦了
+# ------------------------------------
+# 例如：家长控制配了「组 1 全阻断」，而管理员自己正好在组 1；
+# 或者分流规则把管理网段指到了一个不存在的出口。
+# 这时 SSH 还能进（dropbear 独立于数据面），但 LuCI 页面打不开、
+# 也 ping 不通外网 —— 用户会以为设备挂了。
+#
+# `nextgate-cli unlock` 就是为这个场景准备的：一条命令清空所有
+# 生效中的拦截，恢复到"只转发不干预"的初始状态。
+#
+# 输出契约与 ngtool 完全一致（见 ng-output.sh）：
+#   默认 human；-j/--json 只输出一个 JSON 值；退出码 0/1/2/3/4。
+
+set -u
+
+# 应急工具**不能因为找不到库就罢工** —— 它正是出事时用的。
+# 因此这里降级为内置最小实现，而不是直接退出。
+NG_LIB=/usr/lib/nextgate/ng-output.sh
+[ -f "$NG_LIB" ] || NG_LIB="$(dirname "$0")/../lib/nextgate/ng-output.sh"
+if [ -f "$NG_LIB" ]; then
+	. "$NG_LIB"
+else
+	NG_JSON=0
+	NG_EX_USAGE=2
+	ng_json_mode() { [ "${NG_JSON:-0}" -eq 1 ]; }
+	ng_out() { printf '%s\n' "$1"; }
+	ng_err() { _c=$1; shift; printf 'nextgate-cli: %s\n' "$*" >&2; exit "$_c"; }
+	ng_ok() { printf '%s\n' "${1:-ok}"; }
+	ng_need_cmd() { command -v "$1" >/dev/null 2>&1 || ng_err 4 "缺少命令 $1"; }
+	ng_need_ubus() {
+		ubus list "$1" >/dev/null 2>&1 || ng_err 4 "ubus 对象 $1 不可用"
+	}
+	ng_raw() {
+		_o=$1; _m=$2; shift 2
+		if [ $# -gt 0 ]; then ubus call "$_o" "$_m" "$1" 2>/dev/null || printf 'null'
+		else ubus call "$_o" "$_m" 2>/dev/null || printf 'null'; fi
+	}
+	ng_get() {
+		sed -n "s/.*\"$1\":[[:space:]]*\"\{0,1\}\([^\",}]*\)\"\{0,1\}.*/\1/p" | head -1
+	}
+	ng_jval() {
+		_v="${1:-}"
+		if [ -z "$_v" ]; then printf 'null'; return 0; fi
+		case "$_v" in
+		true|false) printf '%s' "$_v"; return 0 ;;
+		esac
+		case "$_v" in
+		*[!0-9-]*) printf '"%s"' "$(printf '%s' "$_v" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g')" ;;
+		*)         printf '%s' "$_v" ;;
+		esac
+	}
+fi
+
+PIN=/sys/fs/bpf/nextgate
+
+# 尽力而为：失败不中断（应急场景必须走完全部步骤）
+try() {
+	"$@" >/dev/null 2>&1 || true
+}
+
+usage() {
+	cat <<'EOF'
+nextgate-cli —— NextGate 应急操作
+
+用法：nextgate-cli [-j] <命令>
+
+  unlock            应急解锁：清空所有拦截与分流，恢复到只转发
+                    （误配置把自己锁住时用这个）
+  resume            撤销 unlock：重新按当前配置下发策略
+
+  status            状态总览（默认 human；-j 输出 JSON）
+  panic-off         完全关闭数据面（最彻底的"排除本软件"手段）
+  panic-on          重新打开数据面
+
+  doctor            自检：检查各组件是否正常，给出下一步建议
+
+选项：
+  -j, --json    只输出一个 JSON 值（给脚本用）
+
+退出码：
+  0 成功 ｜ 1 运行失败 ｜ 2 用法错误 ｜ 3 对象不存在 ｜ 4 依赖不可用
+
+说明：
+  unlock 只清**运行时生效的规则**，不改 UCI 配置。
+  也就是说：解锁后设备恢复正常，但重启会重新加载原配置。
+  确认配置本身有问题时，用 ngtool 改配置，而不是一直靠 unlock。
+
+  panic-off 会把数据面整个停掉（报文完全直通，不打标、不拦截）。
+  这是排查"到底是不是本软件的问题"最快的手段 —— 见运维手册第 8 章。
+EOF
+}
+
+# ---------------------------------------------------------------
+# 状态（统一 JSON 键值）
+# ---------------------------------------------------------------
+# 早期这里是 key=value 行输出，与 ngtool 的 JSON 各说各话，
+# 脚本要写两套解析。现在两边都走同一份 JSON，human 模式只是展开它。
+cmd_status_json() {
+	_ds=$(ng_raw nextgate.datapath status)
+	_dg=$(ng_raw nextgate.diag status)
+	_si=$(ng_raw nextgate.system info)
+	printf '{"datapath_loaded":%s,"datapath_attached":%s,"datapath_enabled":%s,"contract_version":%s,"counts":{"policy":%s,"behavior":%s,"term":%s,"dpi":%s},"behavior_written":%s}\n' \
+		"$(ng_jval "$(printf '%s' "$_ds" | ng_get loaded)")" \
+		"$(ng_jval "$(printf '%s' "$_ds" | ng_get attached)")" \
+		"$(ng_jval "$(printf '%s' "$_dg" | ng_get enabled)")" \
+		"$(ng_jval "$(printf '%s' "$_si" | ng_get contract_version)")" \
+		"$(ng_jval "$(ng_raw nextgate.policy list | ng_get total)")" \
+		"$(ng_jval "$(ng_raw nextgate.behavior list | ng_get total)")" \
+		"$(ng_jval "$(ng_raw nextgate.term list | ng_get total)")" \
+		"$(ng_jval "$(ng_raw nextgate.dpi list | ng_get total)")" \
+		"$(ng_jval "$(ng_raw nextgate.bstats stats | ng_get written)")"
+}
+
+cmd_status() {
+	_j=$(cmd_status_json)
+	ng_out "$_j"
+}
+
+# ---------------------------------------------------------------
+# 应急解锁
+# ---------------------------------------------------------------
+cmd_unlock() {
+	[ "$(ng_json_mode && echo 1 || echo 0)" = "1" ] || printf '=== 应急解锁 ===\n'
+
+	# 1. 停用数据面的拦截/分流逻辑（保留 TC 挂载，只让它不干预）
+	if ubus list nextgate.datapath >/dev/null 2>&1; then
+		try ubus call nextgate.datapath enable '{"enabled":false}'
+		ng_json_mode || printf '  OK 数据面已停用（报文直通，不打标、不拦截）\n'
+	else
+		ng_json_mode || printf '  - 数据面未运行，跳过\n'
+	fi
+
+	# 2. 移除所有 fwmark 路由规则（避免打标残留导致选路异常）
+	#    用 ip rule 的优先级范围定位（1001~1016 是 NG_RULE_PRIO_BASE 起）
+	_removed=0
+	i=1
+	while [ "$i" -le 16 ]; do
+		prio=$((1000 + i))
+		if ip rule del priority "$prio" 2>/dev/null; then
+			_removed=$((_removed + 1))
+			ng_json_mode || printf '  OK 已移除 fwmark 规则 prio=%s\n' "$prio"
+		fi
+		i=$((i + 1))
+	done
+
+	if ng_json_mode; then
+		printf '{"status":"ok","action":"unlock","datapath_enabled":false,"rules_removed":%d,"note":"只清运行时状态，UCI 未改；重启会重新加载原配置"}\n' \
+			"$_removed"
+		return 0
+	fi
+
+	printf '\n解锁完成。当前状态：\n'
+	cmd_status
+	printf '\n注意：这只清运行时状态，UCI 配置未改。重启会重新加载原配置。\n'
+	printf '      确认配置有问题请用 ngtool 修改。\n'
+}
+
+# ---------------------------------------------------------------
+# 恢复
+# ---------------------------------------------------------------
+cmd_resume() {
+	ng_need_ubus nextgate.datapath
+	ng_json_mode || printf '=== 恢复策略下发 ===\n'
+
+	try ubus call nextgate.datapath enable '{"enabled":true}'
+	ng_json_mode || printf '  OK 数据面已启用\n'
+
+	# 重装 fwmark 路由规则。
+	# 必须显式调用：unlock 把 ip rule 删了，而 sidecar 内部记录的
+	# route_installed 仍是 1，探测状态没变就不会自动重装 ——
+	# 表现为"解锁后恢复不了，打标一直不生效"。
+	_routes=false
+	if ubus call nextgate.datapath resync_routes >/dev/null 2>&1; then
+		_routes=true
+		ng_json_mode || printf '  OK fwmark 路由规则已重装\n'
+	fi
+
+	_pol=false
+	if ubus list nextgate.policy >/dev/null 2>&1; then
+		try ubus call nextgate.policy reload
+		_pol=true
+		ng_json_mode || printf '  OK 分流策略已重新下发\n'
+	fi
+	_beh=false
+	if ubus list nextgate.behavior >/dev/null 2>&1; then
+		try ubus call nextgate.behavior apply
+		_beh=true
+		ng_json_mode || printf '  OK 行为规则已重新下发\n'
+	fi
+
+	if ng_json_mode; then
+		printf '{"status":"ok","action":"resume","routes_resynced":%s,"policy_reloaded":%s,"behavior_reapplied":%s}\n' \
+			"$_routes" "$_pol" "$_beh"
+		return 0
+	fi
+
+	printf '\n'
+	cmd_status
+}
+
+# ---------------------------------------------------------------
+# 完全关闭 / 打开数据面
+# ---------------------------------------------------------------
+cmd_panic_off() {
+	ng_need_ubus nextgate.datapath
+	ubus call nextgate.datapath detach >/dev/null 2>&1 || true
+	if ng_json_mode; then
+		printf '{"status":"ok","action":"panic-off","datapath_attached":false}\n'
+		return 0
+	fi
+	printf '数据面已完全摘除（TC 分类器已卸载）。报文完全直通，不打标、不拦截。\n'
+	printf '这是排查"是否本软件导致问题"的最快手段：\n'
+	printf '  摘除后恢复正常 -> 是本软件；仍异常 -> 是上游（PPPoE/DNS/运营商）\n\n'
+	printf '恢复请执行：nextgate-cli panic-on\n'
+}
+
+cmd_panic_on() {
+	ng_need_ubus nextgate.datapath
+	_ok=true
+	ubus call nextgate.datapath attach '{"ifname":"br-lan"}' >/dev/null 2>&1 || _ok=false
+	if ng_json_mode; then
+		printf '{"status":"%s","action":"panic-on","datapath_attached":%s}\n' \
+			"$([ "$_ok" = true ] && echo ok || echo error)" "$_ok"
+		[ "$_ok" = true ] || exit 1
+		return 0
+	fi
+	[ "$_ok" = true ] || printf '  警告：attach 失败，请检查 br-lan 是否存在\n'
+	printf '数据面已重新挂载。\n'
+}
+
+# ---------------------------------------------------------------
+# 自检：给"出问题时第一步做什么"
+# ---------------------------------------------------------------
+cmd_doctor() {
+	if ng_json_mode; then
+		_sidecar=false
+		pgrep -f nextgate-sidecar >/dev/null 2>&1 && _sidecar=true
+		_objs=$(ubus list 2>/dev/null | grep -c '^nextgate\.')
+		_ds=$(ng_raw nextgate.datapath status)
+		_rules=$(ip rule 2>/dev/null | grep -c fwmark)
+		printf '{"sidecar":%s,"ubus_objects":%s,"datapath":%s,"fwmark_rules":%s}\n' \
+			"$(ng_jval "$_sidecar")" "$(ng_jval "${_objs:-0}")" \
+			"$(ng_jval "$_ds")" "$(ng_jval "${_rules:-0}")"
+		return 0
+	fi
+
+	printf '=== NextGate 自检 ===\n\n'
+
+	printf '[1/6] sidecar 进程\n'
+	if pgrep -f nextgate-sidecar >/dev/null 2>&1; then
+		printf '  OK 运行中 (pid %s)\n' "$(pgrep -f nextgate-sidecar | head -1)"
+	else
+		printf '  FAIL 未运行 -> /etc/init.d/nextgate start\n'
+	fi
+
+	printf '[2/6] ubus 对象\n'
+	n=$(ubus list 2>/dev/null | grep -c '^nextgate\.')
+	printf '  %s 个（期望 >= 10）\n' "$n"
+	[ "$n" -ge 8 ] || printf '  FAIL 对象缺失 -> 检查 logread | grep nextgate\n'
+
+	printf '[3/6] 数据面\n'
+	loaded=$(ng_raw nextgate.datapath status | ng_get loaded)
+	attached=$(ng_raw nextgate.datapath status | ng_get attached)
+	printf '  loaded=%s attached=%s\n' "$loaded" "$attached"
+	[ "$attached" = "true" ] || \
+		printf '  FAIL 未挂载 -> 检查 kmod-sched-bpf 是否安装（缺它时 attach 报 ENOENT）\n'
+
+	printf '[4/6] fwmark 路由规则\n'
+	nr=$(ip rule 2>/dev/null | grep -c 'fwmark')
+	printf '  %s 条\n' "$nr"
+	[ "$nr" -eq 0 ] && printf '  FAIL 无规则 -> 打标不会影响选路（检查探测是否 ACTIVE）\n'
+
+	printf '[5/6] 行为记录\n'
+	w=$(ng_raw nextgate.bstats stats | ng_get written)
+	printf '  written=%s\n' "${w:-?}"
+	[ "${w:-0}" = "0" ] && printf '  - 尚无记录（正常，需有连接结束后才写）\n'
+
+	printf '[6/6] 探测\n'
+	links=$(ng_raw nextgate.diag status | ng_get state_name)
+	printf '  状态: %s\n' "${links:-无}"
+
+	printf '\n结论建议：\n'
+	printf '  全部 OK -> 功能正常，问题可能在上游（用 panic-off 二分）\n'
+	printf '  有 FAIL -> 按上面提示逐项修复\n'
+}
+
+# ---- 全局参数 ----
+while [ $# -gt 0 ]; do
+	case "$1" in
+	-j|--json) NG_JSON=1; shift ;;
+	-h|--help) usage; exit 0 ;;
+	*) break ;;
+	esac
+done
+
+case "${1:-}" in
+unlock)     cmd_unlock ;;
+resume)     cmd_resume ;;
+status)     cmd_status ;;
+panic-off)  cmd_panic_off ;;
+panic-on)   cmd_panic_on ;;
+doctor)     cmd_doctor ;;
+""|help)    usage ;;
+*)          ng_err "$NG_EX_USAGE" "未知命令 '$1'（用 nextgate-cli --help 查看）" ;;
+esac

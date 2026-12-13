@@ -1,0 +1,162 @@
+#!/bin/sh
+# conn-attr-alert-check.sh —— 连接归属告警判定（2026-11-22）
+#
+# ===============================================================
+# 定位
+# ===============================================================
+# 本脚本只负责**判定 + 发告警到 syslog**（统一前缀 connattr-alert:）。
+# 告警的**传输与通知**（远程 syslog / 钉钉 / 邮件 / Prometheus Alertmanager）
+# 由外部监控系统负责 —— 这是评审要求的"启用前接通告警通道"的**发出侧**。
+#
+# 它不改变任何数据面状态：不改规则、不动 map。纯观察。
+#
+# ===============================================================
+# 五类告警（评审指定）
+# ===============================================================
+#   1 heartbeat_stale   worker 心跳超过 --heartbeat-max 秒未更新      → critical
+#   2 protect_capacity  protect 开启 + 使用率 ≥ HWM                    → warning（容量压力）
+#   3 protect_stuck     protect 开启 + 使用率 < LWM 超过 --protect-max → warning（恢复异常）
+#   4 watchdog_stale    watchdog 状态文件过期                          → critical
+#   5 forced_open       watchdog 处于 FORCED_OPEN                      → critical（降级运行）
+#   （+ map_high 使用率 ≥ --map-warn 但未触发 protect → info/warning 预警）
+#
+# 恢复时发 `resolved: <type>`，便于外部关闭告警（需要 --once 周期性运行）。
+#
+# 去重：同一类型在 --suppress 秒内不重复发送；状态存 /var/run/conn-attr.alerts
+#
+# 用法：
+#   ./conn-attr-alert-check.sh --once            # 供 cron/循环调用
+#   ./conn-attr-alert-check.sh --loop 30         # 自带循环（调试）
+# ===============================================================
+set -u
+TBL="${TBL:-ngtconn}"
+STATUS=/var/run/conn-attr.status
+WDOG=/var/run/conn-attr.watchdog
+STATE=/var/run/conn-attr.alerts
+HEARTBEAT_MAX="${HEARTBEAT_MAX:-30}"
+PROTECT_MAX="${PROTECT_MAX:-600}"
+WDOG_MAX="${WDOG_MAX:-30}"
+MAP_WARN="${MAP_WARN:-60}"
+SUPPRESS="${SUPPRESS:-300}"
+HWM="${HWM:-80}"
+LWM="${LWM:-60}"
+
+log() { logger -t nextgate-connattr "connattr-alert: $*"; echo "[$(date +%H:%M:%S)] $*"; }
+now() { date +%s; }
+mtime() { [ -f "$1" ] || { echo 0; return; }; date -r "$1" +%s 2>/dev/null || echo 0; }
+
+# 状态文件既可能是单行空格分隔（worker），也可能是多行（watchdog），
+# 所以按"字段"解析而不是按行首匹配（踩过：单行文件里只有 time 能取到）
+kv() {
+	[ -f "$2" ] || return 0
+	awk -v k="$1" '{
+		for (i = 1; i <= NF; i++)
+			if (index($i, k "=") == 1) { print substr($i, length(k) + 2); exit }
+	}' "$2" 2>/dev/null
+}
+num() { case "${1:-}" in ''|*[!0-9]*) echo "${2:-0}" ;; *) echo "$1" ;; esac; }
+
+# 已发送状态：文件里存 "type=<ts>"
+last_sent() { kv "$1" "$STATE" 2>/dev/null || echo 0; }
+mark_sent() {
+	_t=$1; _ts=$(now)
+	{ grep -v "^$_t=" "$STATE" 2>/dev/null; echo "$_t=$_ts"; } > "$STATE.tmp" 2>/dev/null
+	mv "$STATE.tmp" "$STATE" 2>/dev/null
+}
+clear_sent() {
+	_t=$1
+	[ -f "$STATE" ] || return 0
+	grep -v "^$_t=" "$STATE" 2>/dev/null > "$STATE.tmp"; mv "$STATE.tmp" "$STATE" 2>/dev/null
+}
+
+# $1=type $2=severity $3=message
+raise() {
+	_type=$1; _sev=$2; shift 2
+	_msg="$*"
+	_ls=$(num "$(last_sent "$_type")")
+	# 从未发送过（_ls=0）时不得抑制；否则 now-0 恒小于窗口 → 永远发不出
+	if [ "$_ls" -gt 0 ] && [ $(( $(now) - _ls )) -lt "$(num "$SUPPRESS")" ]; then
+		return 0
+	fi
+	log "severity=$_sev type=$_type $_msg"
+	mark_sent "$_type"
+}
+
+resolve() {
+	_type=$1
+	[ "$(num "$(last_sent "$_type")")" -gt 0 ] || return 0
+	log "resolved: $_type"
+	clear_sent "$_type"
+}
+
+check_once() {
+	[ -f "$STATUS" ] || { raise no_status warning "worker 状态文件不存在（worker 未启动？）"; return; }
+
+	_age=$(( $(now) - $(nb=$(mtime "$STATUS"); num "$nb") ))
+	_pct=$(num "$(kv pct "$STATUS")"); _used=$(num "$(kv used "$STATUS")")
+	_pend=$(num "$(kv pending "$STATUS")"); _prot=$(kv protect "$STATUS")
+
+	# 1) 心跳
+	if [ "$_age" -gt "$(num "$HEARTBEAT_MAX")" ]; then
+		raise heartbeat_stale critical "worker 心跳已 ${_age}s 未更新（阈值 ${HEARTBEAT_MAX}s）"
+	else
+		resolve heartbeat_stale
+	fi
+
+	# 2/3) protect 分层
+	if [ "$_prot" = "on" ]; then
+		if [ -n "${_pct:-}" ] && [ "$_pct" -ge "$(num "$HWM")" ]; then
+			raise protect_capacity warning "protect 开启且使用率 ${_pct}% ≥ HWM ${HWM}%（容量压力）"
+			resolve protect_stuck
+		elif [ -n "${_pct:-}" ] && [ "$_pct" -lt "$(num "$LWM")" ]; then
+			raise protect_stuck warning "protect 开启但使用率仅 ${_pct}% < LWM ${LWM}%（恢复异常）"
+			resolve protect_capacity
+		else
+			resolve protect_stuck; resolve protect_capacity
+		fi
+	else
+		resolve protect_capacity; resolve protect_stuck
+	fi
+
+	# 4/5) watchdog
+	if [ -f "$WDOG" ]; then
+		_wage=$(( $(now) - $(nb=$(mtime "$WDOG"); num "$nb") ))
+		_wstate=$(kv state "$WDOG")
+		if [ "$_wage" -gt "$(num "$WDOG_MAX")" ]; then
+			raise watchdog_stale critical "watchdog 状态已 ${_wage}s 未更新（阈值 ${WDOG_MAX}s）"
+		else
+			resolve watchdog_stale
+		fi
+		if [ "$_wstate" = "FORCED_OPEN" ]; then
+			_degr=$(num "$(kv degraded_duration "$WDOG")")
+			raise forced_open critical "fail-open 降级中（state=FORCED_OPEN，degraded_duration=${_degr:-?}s）"
+		else
+			resolve forced_open
+		fi
+	else
+		raise watchdog_stale critical "watchdog 状态文件不存在"
+	fi
+
+	# map 预警（未触发 protect 但使用率高）
+	if [ -n "${_pct:-}" ] && [ "$_pct" -ge "$(num "$MAP_WARN")" ] && [ "$_prot" != "on" ]; then
+		raise map_high warning "map 使用率 ${_pct}% ≥ 预警阈值 ${MAP_WARN}%（${_used} 条）"
+	else
+		resolve map_high
+	fi
+
+	if [ -n "${_pend:-}" ] && [ "$_pend" -gt 100 ]; then
+		raise pending_backlog warning "pending 积压 ${_pend} 条（纠正器可能滞后）"
+	else
+		resolve pending_backlog
+	fi
+}
+
+case "${1:---once}" in
+--once) check_once ;;
+--loop)
+	_n="${2:-30}"
+	while :; do check_once; sleep "$_n"; done
+	;;
+-h|--help) sed -n '2,40p' "$0"; exit 0 ;;
+*) echo "用法: $0 [--once|--loop N]" >&2; exit 2 ;;
+esac

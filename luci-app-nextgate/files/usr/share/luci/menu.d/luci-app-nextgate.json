@@ -1,0 +1,15 @@
+{
+	"admin/network/nextgate": {
+		"title": "NextGate",
+		"order": 65,
+		"action": {
+			"type": "view",
+			"path": "nextgate/app"
+		},
+		"depends": {
+			"acl": [
+				"nextgate"
+			]
+		}
+	}
+}

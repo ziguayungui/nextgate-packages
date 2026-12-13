@@ -1,0 +1,61 @@
+#!/bin/sh
+# 99-nextgate-wan —— WAN 模块首次启动前置条件（2026-11-20）
+#
+# ===============================================================
+# 这个文件是从旧 nextgate 包「漏迁移」过来的
+# ===============================================================
+# 包拆分时，原来的 nextgate/files/etc/uci-defaults/99-nextgate
+# 里有三个前置条件，分别属于三个模块，删除旧包时必须各归其位：
+#
+#   1) dnsmasq logqueries=1   → DPI 的 DNS 学习需要      → 已迁 dpi
+#   2) ping_group_range       → WAN 的 ICMP 探测需要     → 本文件
+#   3) keep.d（升级保留）     → DPI 的数据资产           → 已迁 dpi
+#
+# ===============================================================
+# 为什么 WAN 需要 ping_group_range
+# ===============================================================
+# WAN 健康检测用 SOCK_DGRAM + IPPROTO_ICMP（现代 Linux 上 ping 的实现），
+# 该 socket 要求 net.ipv4.ping_group_range 覆盖当前 gid。
+#
+# OpenWrt 默认值是 "1 0"（空区间 = 禁用）。root 恒被允许，所以
+# 以 root 运行时看不出问题；一旦以非 root 运行就失败，且报错是
+# Permission denied —— 很容易被误判成"权限配置问题"而不是 sysctl。
+#
+# 后果：干净设备上健康检测的 ICMP 探测可能全部失败 →
+# 双 WAN 切换判定拿不到连通性数据（表现为"不切换"或"频繁切换"）。
+# ===============================================================
+
+cur_range=$(cat /proc/sys/net/ipv4/ping_group_range 2>/dev/null)
+if [ "$cur_range" != "0	2147483647" ]; then
+	echo "0 2147483647" > /proc/sys/net/ipv4/ping_group_range 2>/dev/null
+	logger -t nextgate-wan "已放开 ping_group_range（ICMP 探测前置条件）"
+fi
+
+# IPv6 探测目标（WAN 健康/出口守门 IPv6 放行需要 v6 连通性证据）
+[ -n "$(uci -q get nextgate.global.probe_v6_target 2>/dev/null)" ] || \
+	uci set nextgate.global.probe_v6_target='2400:3200::1'
+
+# A2 draining 默认值（仅缺省时写入；不覆盖用户已设置）
+if ! uci -q get nextgate.wan >/dev/null 2>&1; then
+	uci set nextgate.wan=wan
+fi
+[ -n "$(uci -q get nextgate.wan.drain_min_wait 2>/dev/null)" ] || \
+	uci set nextgate.wan.drain_min_wait=150
+[ -n "$(uci -q get nextgate.wan.drain_timeout 2>/dev/null)" ] || \
+	uci set nextgate.wan.drain_timeout=600
+[ -n "$(uci -q get nextgate.wan.draining_enabled 2>/dev/null)" ] || \
+	uci set nextgate.wan.draining_enabled=1
+# WAN 出口守门（deny-only 阶段）：默认关闭，由管理员显式开启。
+# enabled=1 时 ingress 内所有 IPv4/IPv6 转发都会被丢弃，直到功能接通放行路径。
+[ -n "$(uci -q get nextgate.guard 2>/dev/null)" ] || {
+	uci set nextgate.guard=egress_guard
+	uci set nextgate.guard.enabled=0
+	uci set nextgate.guard.allow_egress=0
+	uci set nextgate.guard.lease_seconds=10
+	uci set nextgate.guard.health_max_age_ms=5000
+	uci commit nextgate 2>/dev/null
+}
+
+uci commit nextgate 2>/dev/null
+
+exit 0

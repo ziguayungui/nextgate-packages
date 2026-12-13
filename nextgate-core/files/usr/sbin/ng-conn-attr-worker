@@ -1,0 +1,252 @@
+#!/bin/sh
+# conn-attr-worker.sh —— 连接归属维护 worker（P0-4，2026-11-21）
+#
+# ===============================================================
+# 职责（按评审意见定位）
+# ===============================================================
+#   · pending 消费者        —— 复用纠正（nft 无法覆盖值）
+#   · 容量守护 / 准入控制    —— 越过 HWM 时拒绝受管新连接（A22）
+#   · 异常监控              —— pending 积压、map 使用率
+# 它**不是**每包选路的同步路径：数据面不依赖 worker 存在。
+#
+# ===============================================================
+# 容量保护为什么用「规则存在与否」
+# ===============================================================
+# 实测（决策 93）：nft 规则无法查询全局标志（常量键查 map/set 全部被拒）。
+# 因此保护状态只能表达为「protect_pre 链里有没有 drop 规则」：
+#   越过高水位 → worker 插入 drop 规则（一条 netlink 操作，毫秒级生效）
+#   连续确认低于低水位 → worker 删除它
+#
+# ===============================================================
+# 已知边界（不得声称严格 fail-closed）
+# ===============================================================
+# A22-3（worker 停止运行）在 nft-only 下**不可严格达成**：
+# 数据面读不到"worker 是否活着"。补偿手段只有 procd 监督（窗口=重启时间）
+# 或走 BPF（需内核 BTF）。本脚本不宣称覆盖 A22-3。
+#
+# ===============================================================
+# 用法
+# ===============================================================
+#   ./conn-attr-worker.sh                      # 前台
+#   ./conn-attr-worker.sh --daemon             # 后台
+#   ./conn-attr-worker.sh --interval 1 --hwm 80 --lwm 60 --confirm 5
+# ===============================================================
+set -u
+INTERVAL="${INTERVAL:-1}"
+HWM="${HWM:-80}"
+LWM="${LWM:-60}"
+CONFIRM="${CONFIRM:-5}"
+LOCK="${LOCK:-/var/run/conn-attr-worker.lock}"
+LCK="${LCK:-/var/run/conn-attr-worker.flock}"
+TBL="${TBL:-ngtconn}"
+APPLY="${APPLY:-/usr/sbin/ng-conn-attr-apply}"
+READY="${READY:-/var/run/conn-attr.ready}"
+STATUS="${STATUS:-/var/run/conn-attr.status}"
+VALIDATE="${VALIDATE:-/usr/sbin/ng-conn-attr}"
+RECLAIM="${RECLAIM:-/usr/sbin/ng-conn-attr-reclaim}"
+RECONCILE="${RECONCILE:-/usr/sbin/ng-conn-attr-reconcile}"
+LANFILE="${LANFILE:-/var/run/conn-attr.lan}"
+
+log() { echo "[$(date +%H:%M:%S)] $*"; }
+
+have_table() { nft list table inet "$TBL" >/dev/null 2>&1; }
+
+lan_if() { cat /var/run/conn-attr.lan 2>/dev/null || echo br-lan; }
+
+map_capacity() {
+	# 从 map 定义里取 size（两个 map 取第一个可读到的）
+	_c=$(nft list map inet "$TBL" c4u 2>/dev/null | grep -oE 'size [0-9]+' | head -1 | awk '{print $2}')
+	[ -z "$_c" ] && _c=$(nft list map inet "$TBL" c4t 2>/dev/null | grep -oE 'size [0-9]+' | head -1 | awk '{print $2}')
+	echo "${_c:-0}"
+}
+
+entry_count() {
+	_t=$(nft list map inet "$TBL" c4t 2>/dev/null | grep -oE '0x[0-9a-f]+' | wc -l)
+	_u=$(nft list map inet "$TBL" c4u 2>/dev/null | grep -oE '0x[0-9a-f]+' | wc -l)
+	echo $(( ${_t:-0} + ${_u:-0} ))
+}
+
+pending_count() {
+	_t=$(nft list map inet "$TBL" pending4t 2>/dev/null | grep -oE '0x[0-9a-f]+' | wc -l)
+	_u=$(nft list map inet "$TBL" pending4u 2>/dev/null | grep -oE '0x[0-9a-f]+' | wc -l)
+	echo $(( ${_t:-0} + ${_u:-0} ))
+}
+
+protect_on() { nft list chain inet "$TBL" protect_pre 2>/dev/null | grep -q 'comment "protect_drop"'; }
+
+protect_enable() {
+	protect_on && return 0
+	_list=$(lan_if)
+	# 逐口安装（发起侧可能是 LAN + 各 WAN 的列表）
+	# 语法注意（实测）：drop 是终止语句，counter 必须在它**之前**，
+	# comment 在它之后；`tcp`/`udp` 不能单独作表达式，要用 meta l4proto { tcp, udp }
+	_n=0
+	for _if in $_list; do
+		nft add rule inet "$TBL" protect_pre "iifname $_if ct state new meta l4proto { tcp, udp } \
+			counter drop comment protect_drop" 2>/dev/null && _n=$((_n + 1))
+	done
+	if [ "$_n" -gt 0 ]; then
+		log "已开启保护：拒绝受管新连接（接口=$_list，共 $_n 条）"
+	else
+		log "保护开启失败：未添加任何 drop 规则（接口=$_list）"
+	fi
+}
+
+protect_disable() {
+	protect_on || return 0
+	for h in $(nft -a list chain inet "$TBL" protect_pre 2>/dev/null \
+			| grep -F 'comment "protect_drop"' | grep -oE 'handle [0-9]+' | awk '{print $2}'); do
+		nft delete rule inet "$TBL" protect_pre handle "$h" 2>/dev/null
+	done
+	log "已解除保护"
+}
+
+# 单实例互斥：flock 是权威锁；PID 文件仅供 watchdog/emergency 读取。
+# 只有成功持有 flock 的实例才写/清 PID 文件，避免竞争实例删除在运行实例的 PID 文件。
+acquire_lock() {
+	exec 9>"$LCK" || { log "无法打开 worker 锁文件 $LCK"; exit 1; }
+	if ! flock -n 9; then
+		_pid=$(cat "$LOCK" 2>/dev/null)
+		log "已有 worker 在运行（pid=${_pid:-?}），退出"
+		exit 0
+	fi
+	echo $$ > "$LOCK" || { log "无法写入 worker PID 文件 $LOCK"; exit 1; }
+}
+
+cleanup() { rm -f "$LOCK" "$READY"; }
+
+# 参数
+while [ $# -gt 0 ]; do
+	case "$1" in
+	--interval) INTERVAL="$2"; shift 2 ;;
+	--hwm) HWM="$2"; shift 2 ;;
+	--lwm) LWM="$2"; shift 2 ;;
+	--confirm) CONFIRM="$2"; shift 2 ;;
+	--daemon) DAEMON=1; shift ;;
+	-h|--help) echo "用法: $0 [--interval N] [--hwm 80] [--lwm 60] [--confirm 5] [--daemon]"; exit 0 ;;
+	*) echo "未知参数: $1" >&2; exit 2 ;;
+	esac
+done
+
+[ "${DAEMON:-0}" = "1" ] && { "$0" --interval "$INTERVAL" --hwm "$HWM" --lwm "$LWM" --confirm "$CONFIRM" >/dev/null 2>&1 & exit 0; }
+
+acquire_lock
+rm -f "$READY"
+trap cleanup EXIT
+trap 'cleanup; exit 0' INT TERM
+# 重启计数（监控 worker 异常重启）
+_rc=$(cat /var/run/conn-attr.restarts 2>/dev/null || echo 0); echo $((_rc + 1)) > /var/run/conn-attr.restarts 2>/dev/null
+
+# C0：APPLY 必须存在且可执行；否则 pending 无法消费，明确失败而不是静默重试
+if [ ! -x "$APPLY" ]; then
+	log "APPLY 不可执行: $APPLY（pending 无法消费），worker 退出"
+	exit 1
+fi
+
+while ! have_table; do
+	log "未发现 $TBL 表，等待 10s（连接归属未启用？）"
+	sleep 10
+done
+
+CAP=$(map_capacity)
+[ "$CAP" -gt 0 ] || CAP=0
+log "worker 启动（interval=${INTERVAL}s, hwm=${HWM}%, lwm=${LWM}%, confirm=${CONFIRM}, capacity=$CAP）"
+
+# C3：周期对账（刷新存活归属/清理死亡归属）；成功才写 ready，失败清除
+cfg() { uci -q get "nextgate.connattr.$1" 2>/dev/null; }
+REC_INTERVAL="${RECONCILE_INTERVAL:-$(cfg reconcile_interval)}"; REC_INTERVAL="${REC_INTERVAL:-60}"
+REC_GRACE="${RECONCILE_GRACE:-$(cfg reconcile_grace)}"; REC_GRACE="${REC_GRACE:-60}"
+
+write_ready() {
+	_rt=$(date +%s)
+	printf 'ready=1 time=%s pid=%s\n' "$_rt" "$$" > "${READY}.tmp.$$" 2>/dev/null &&
+		mv -f "${READY}.tmp.$$" "$READY" 2>/dev/null
+}
+
+run_reconcile() {
+	_out=$(TBL="$TBL" LANFILE="$LANFILE" VALIDATE="$VALIDATE" \
+		RECONCILE_GRACE="$REC_GRACE" "$RECONCILE" run 2>&1); _rc=$?
+	if [ "$_rc" -eq 0 ]; then
+		write_ready
+		log "周期对账成功，ready=1"
+	else
+		rm -f "$READY"
+		log "周期对账失败/UNTRUSTED（rc=$_rc）：$_out；ready 已清除"
+	fi
+	return "$_rc"
+}
+
+run_reconcile || true
+
+LOW_STREAK=0
+
+# 启动即写一次心跳（踩过： watchdog 把"尚未写状态"当作心跳失效，导致一启动就 fail-open）
+{
+	printf 'time=%s cap=%s used=%s pct=%s pending=%s protect=%s restarts=%s\n' \
+		"$(date +%s)" "$CAP" "$(entry_count)" \
+		"$(( $(entry_count) * 100 / (CAP > 0 ? CAP : 1) ))" \
+		"$(pending_count)" "$(protect_on && echo on || echo off)" \
+		"$(cat /var/run/conn-attr.restarts 2>/dev/null || echo 0)"
+} > "${STATUS}.tmp" 2>/dev/null && \
+	mv -f "${STATUS}.tmp" "$STATUS" 2>/dev/null
+
+_last_rec=$(date +%s)
+while :; do
+	if ! have_table; then
+		log "表被删除，退出"
+		exit 0
+	fi
+	_now=$(date +%s)
+	if [ $((_now - _last_rec)) -ge "$REC_INTERVAL" ]; then
+		run_reconcile || true
+		_last_rec=$_now
+	fi
+
+	# 容量守护
+	if [ "$CAP" -gt 0 ]; then
+		N=$(entry_count)
+		USED=$(( N * 100 / CAP ))
+		if [ "$USED" -ge "$HWM" ]; then
+			LOW_STREAK=0
+			protect_enable
+			log "使用率 ${USED}%（${N}/${CAP}）≥ HWM ${HWM}% → 保护中"
+		elif protect_on; then
+			if [ "$USED" -lt "$LWM" ]; then
+				LOW_STREAK=$((LOW_STREAK + 1))
+			else
+				LOW_STREAK=0
+			fi
+			if [ "$LOW_STREAK" -ge "$CONFIRM" ]; then
+				protect_disable
+				LOW_STREAK=0
+			else
+				log "使用率 ${USED}% < LWM ${LWM}%，确认 ${LOW_STREAK}/${CONFIRM} → 仍保护"
+			fi
+		fi
+	fi
+
+	# 复用纠正
+	n=$(pending_count)
+	if [ "$n" -gt 0 ]; then
+		log "发现 $n 条待纠正，开始处理"
+		_out=$("$APPLY" --once 2>&1); _arc=$?
+		[ -n "$_out" ] && printf '%s\n' "$_out" | sed 's/^/[apply] /'
+		if [ "$_arc" -ne 0 ]; then
+			log "apply 失败 rc=$_arc，pending 保留（未消费）"
+		else
+			log "apply 完成，剩余 $(pending_count) 条"
+		fi
+	fi
+
+	# 状态快照（监控用；评审要求 worker 存活/卡死可观测）
+	{
+		printf 'time=%s cap=%s used=%s pct=%s pending=%s protect=%s restarts=%s\n' \
+			"$(date +%s)" "$CAP" "$(entry_count)" \
+			"$(( $(entry_count) * 100 / (CAP > 0 ? CAP : 1) ))" \
+			"$(pending_count)" "$(protect_on && echo on || echo off)" \
+			"$(cat /var/run/conn-attr.restarts 2>/dev/null || echo 0)"
+	} > "${STATUS}.tmp" 2>/dev/null && \
+		mv -f "${STATUS}.tmp" "$STATUS" 2>/dev/null
+
+	sleep "$INTERVAL"
+done

@@ -1,0 +1,22 @@
+#!/bin/sh /etc/rc.common
+# C2-S4：per-line DNS 路由的启动应用（应用逻辑在 nextgate-wan 的 ubus 方法内）。
+# 不占用 nextgate-wan 主循环：等 wan ubus 就绪后调用 dns_policy_apply（幂等）。
+START=99
+STOP=10
+
+start() {
+	(
+		for i in 1 2 3 4 5 6 7 8 9 10; do
+			sleep 3
+			if ubus call nextgate.wan dns_policy_apply >/dev/null 2>&1; then
+				logger -t nextgate "dns-policy: applied on boot (try $i)"
+				return 0
+			fi
+		done
+		logger -t nextgate "dns-policy: not applied on boot (no rules/wan not ready)"
+	) &
+}
+
+stop() {
+	: # 关机/重启不清除持久化配置；仅当用户显式调用 dns_policy_clear 才回滚
+}

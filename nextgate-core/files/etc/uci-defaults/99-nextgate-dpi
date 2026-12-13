@@ -1,0 +1,56 @@
+#!/bin/sh
+# 99-nextgate-dpi —— DPI 首次启动前置条件（2026-11-20）
+#
+# ===============================================================
+# 这个文件是「漏迁移」修复
+# ===============================================================
+# 包拆分后 DPI 独立成 nextgate-dpi 包，但它的一个**运行前置条件**
+# 留在了旧的 nextgate 包里没搬：
+#
+#   nextgate/files/etc/uci-defaults/99-nextgate
+#
+# 那个脚本做两件事：
+#   1) touch /etc/config/nextgate
+#   2) **开启 dnsmasq 的 logqueries**
+#
+# 第 2 件是 DPI 的硬依赖 —— DPI 的 DNS 学习读的是 dnsmasq 的
+# `reply <域名> is <IP>` 日志行（见 dpi/include/ng_dnslog.h）。
+# 不开启时：
+#   - dnslog 跟随器正常运行，日志里也有 "following dnsmasq queries"
+#   - 但**永远收不到任何 DNS 应答**
+#   - app_map 始终为空 → dns_hits 恒 0
+# 这个组合极具迷惑性：跟随器在跑、没有报错、TLS SNI 链路还工作，
+# 看起来"只是没匹配到域名"。真机首轮验证踩过这个坑
+# （Docs/2026-11-04_真机首轮验证报告.md §12.4）。
+#
+# 后果（本次审计发现）：
+#   按 dist-testbuild/install.sh 只装 dp/wan/dpi/engine 的**干净设备**上，
+#   logqueries 保持 0 → 识别里最精准的 DNS 学习整条链路静默失效。
+#   现有测试机之所以正常，是因为历史上装过旧的 nextgate 包。
+#
+# 为什么放在 dpi 包而不是 dp：
+#   依赖方是 DPI 的 DNS 学习，按"谁依赖谁负责"的原则归 dpi。
+#   dp 包的 postinst 只负责启动数据面，不该管识别的前置条件。
+# ===============================================================
+
+[ -f /etc/config/nextgate ] || touch /etc/config/nextgate
+
+if [ -f /etc/config/dhcp ]; then
+	cur=$(uci -q get dhcp.@dnsmasq[0].logqueries)
+	if [ "$cur" != "1" ]; then
+		uci -q set dhcp.@dnsmasq[0].logqueries=1 && uci -q commit dhcp
+		/etc/init.d/dnsmasq reload >/dev/null 2>&1
+		logger -t nextgate-dpi "已开启 dnsmasq logqueries（DNS 学习的前置条件）"
+	fi
+fi
+
+exit 0
+
+# ---- 每终端连接数限制（2026-12-04）----
+# 默认关闭，避免升级后改变用户行为。
+[ -n "$(uci -q get nextgate.connlimit)" ] || {
+	uci set nextgate.connlimit=connlimit
+	uci set nextgate.connlimit.enabled='0'
+	uci set nextgate.connlimit.max_conn='200'
+	uci commit nextgate
+}

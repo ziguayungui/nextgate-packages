@@ -1,0 +1,192 @@
+#!/bin/sh
+# ng-explain —— 白盒诊断：一条流量从域名到最终决策的完整链路
+#
+# ===============================================================
+# 为什么有这个工具（用户诉求）
+# ===============================================================
+#   "我想做下数据校验，有没有日志信息，可以打印出来当前数据流量，
+#    访问的域名，IP，识别为什么应用了，什么分类等等信息。
+#    这样我调测的时候也可以看到识别规则的结果。整个中间过程白盒。"
+#
+# 底层是 nextgate.diag explain（本次新增）。本脚本只是把它做得更顺手：
+#   - 一次查多个域名
+#   - 输出对齐的中文表格，而不是裸 JSON
+#   - 支持从 conntrack / conn_list 里批量取真实域名
+#   - 支持 watch 模式持续打印
+#
+# ===============================================================
+# 用法
+# ===============================================================
+#   ng-explain www.bilibili.com                 # 单域名
+#   ng-explain www.bilibili.com www.douyin.com  # 多域名
+#   ng-explain -g 2 www.bilibili.com            # 指定终端组（默认 1）
+#   ng-explain -j www.bilibili.com              # 输出原始 JSON
+#   ng-explain -a                               # 解释 conn_list 里的全部真实连接
+#   ng-explain -w                               # 每 2 秒刷新 -a（观察实时流量）
+#
+# 退出码：0 全部链路完整；1 有链路中断（dns 未命中 / app_id=0 / 未落数据面）
+# ===============================================================
+set -u
+
+GROUP=1
+JSON=0
+ALL=0
+WATCH=0
+DOMAINS=""
+
+usage() {
+	sed -n '2,30p' "$0" | sed 's/^# \{0,1\}//'
+	exit 2
+}
+
+while [ $# -gt 0 ]; do
+	case "$1" in
+	-g) GROUP="$2"; shift 2 ;;
+	-j) JSON=1; shift ;;
+	-a) ALL=1; shift ;;
+	-w) WATCH=1; ALL=1; shift ;;
+	-h|--help) usage ;;
+	-*) echo "未知选项: $1" >&2; usage ;;
+	*) DOMAINS="$DOMAINS $1"; shift ;;
+	esac
+done
+
+# ---- 从 ubus JSON 里取一个字段（设备上没有 jq）----
+jget() {
+	printf '%s' "$1" | tr -d '\n' \
+		| sed -n "s/.*\"$2\":[[:space:]]*\"\([^\"]*\)\".*/\1/p" | head -1
+}
+jgetnum() {
+	printf '%s' "$1" | tr -d '\n' \
+		| sed -n "s/.*\"$2\":[[:space:]]*\(-\{0,1\}[0-9][0-9]*\).*/\1/p" | head -1
+}
+
+# 取 conn_list 里的真实域名（去重、去过短）
+conn_domains() {
+	ubus call nextgate.dpi conn_list 2>/dev/null \
+		| tr ',' '\n' \
+		| sed -n 's/.*"domain":[[:space:]]*"\([^"]*\)".*/\1/p' \
+		| grep -E '\.' | sort -u
+}
+
+explain_one() {
+	_d="$1"
+	# ★ 2026-11-19：识别真相走 nextgate.dpi lookup。
+	#
+	# 原来是 ubus call nextgate.diag explain —— 但 diag 在 **wan 包**里，
+	# 它靠直接链接 dpi 的符号判断"识别模块是否可用"。包拆分后
+	# 两者是不同进程，符号永远为 NULL → 永远返回
+	# "应用识别模块未安装"，白盒诊断实际不可用（实测）。
+	#
+	# 识别在 dpi 进程里，就直接问它；管控动作另说。
+	_r=$(ubus call nextgate.dpi lookup "{\"domain\":\"$_d\"}" 2>/dev/null)
+	_diag=$(ubus call nextgate.diag explain "{\"domain\":\"$_d\",\"group\":$GROUP}" 2>/dev/null)
+
+	if [ "$JSON" = "1" ]; then
+		printf '%s\n' "$_r"
+		return 0
+	fi
+
+	# DNS 层
+	# lookup 的返回：result=matched/unmatched，pattern/comment/class/rule_app_id
+	_res=$(jget "$_r" result)
+	if [ "$_res" = "matched" ]; then _matched=1; else _matched=0; fi
+	_pat=$(jget "$_r" pattern)
+	_cmt=$(jget "$_r" comment)
+	_cls=$(jgetnum "$_r" class)
+	_aid=$(jgetnum "$_r" rule_app_id)
+	# 应用名：用注册表把 app_id 翻成名字
+	_nm=""
+	if [ -n "$_aid" ] && [ "$_aid" != "0" ]; then
+		_nm=$(awk -F'\t' -v id="$_aid" '$1==id{print $2; exit}' \
+			/usr/data/nextgate/app_registry.tsv 2>/dev/null)
+	fi
+	# 数据面动作：diag 可用时才有
+	#
+	# ★ 2026-12-04：diag 在 wan 包里，靠直接链接 dpi 符号判断可用性；
+	#   包拆分后符号恒为 NULL → 永远 unavailable，但 dpi 其实正常。
+	#   这里必须把"取不到"与"动作=NONE"分开，否则会误读成"识别了但没下发"。
+	_diag_st=$(jget "$_diag" status)
+	if [ "$_diag_st" = "unavailable" ]; then
+		_act="—(diag不可用)"
+		_act_unknown=1
+	else
+		_act=$(jget "$_diag" app_verdict_action)
+		_act="${_act:-NONE}"
+		_act_unknown=0
+	fi
+
+	printf '%-38s ' "$_d"
+
+	if [ "${_matched:-0}" = "0" ]; then
+		printf '未收录(只能靠SNI/IP兜底)\n'
+		return 1
+	fi
+
+	if [ -z "${_aid:-}" ] || [ "${_aid:-0}" = "0" ]; then
+		printf '规则=%-22s 分类=%-6s app_id=0(应用级管控无效)\n' \
+			"$_pat" "${_cls:-?}"
+		return 1
+	fi
+
+	printf '规则=%-20s 应用=%-14s 分类=%-6s 数据面=%s\n' \
+		"$_pat" "${_nm:-?}" "${_cls:-?}" "${_act:-NONE}"
+
+	# diag 不可用 → 数据面状态未知，不算"未走完"
+	[ "${_act_unknown:-0}" = "1" ] && return 2
+
+	# 链路完整性：app_id 有、数据面动作不是 NONE 才算走完
+	[ "${_act:-NONE}" = "NONE" ] && return 1
+	return 0
+}
+
+run_once() {
+	_fail=0
+	_n=0
+	_unknown=0
+
+	printf '=== 白盒诊断（group=%s）===\n' "$GROUP"
+	printf '列：域名 → 命中规则 → 应用名 → 分类 → 数据面动作\n\n'
+
+	if [ "$ALL" = "1" ]; then
+		DOMAINS=$(conn_domains)
+		if [ -z "$DOMAINS" ]; then
+			echo "（conn_list 为空 —— 还没有被识别的连接。"
+			echo "  先让内网设备上网，或开机后等几秒）"
+			return 0
+		fi
+	fi
+
+	for d in $DOMAINS; do
+		explain_one "$d"
+		case $? in
+		1) _fail=$((_fail+1)) ;;
+		2) _unknown=$((_unknown+1)) ;;
+		esac
+		_n=$((_n+1))
+	done
+
+	if [ "${_unknown:-0}" -gt 0 ]; then
+		printf '\n共 %d 个域名，%d 个链路未走完，%d 个数据面状态未知（diag 不可用）\n' \
+			"$_n" "$_fail" "$_unknown"
+	else
+		printf '\n共 %d 个域名，%d 个链路未走完\n' "$_n" "$_fail"
+	fi
+	[ "$_fail" -eq 0 ] || return 1
+	return 0
+}
+
+if [ -z "$DOMAINS" ] && [ "$ALL" = "0" ]; then
+	usage
+fi
+
+if [ "$WATCH" = "1" ]; then
+	while :; do
+		clear 2>/dev/null || printf '\033[2J\033[H'
+		date '+%Y-%m-%d %H:%M:%S'
+		run_once
+		sleep 2
+	done
+fi
+
+run_once

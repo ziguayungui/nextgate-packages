@@ -1,0 +1,149 @@
+#!/bin/sh
+# nextgate-start-all —— 按依赖图启动 all 服务（M3，2026-12-09）
+#
+# ===============================================================
+# 为什么需要这个脚本
+# ===============================================================
+# `procd` 的 start/restart 是**异步**的：init 脚本 start() 里调用
+# procd_open_instance 后立刻返回，进程才刚开始加载。所以：
+#
+#   dp restart; sleep 8; wan restart; sleep 8; dpi restart
+#
+# 这种写法在慢盘/慢 CPU 上必然不够，而在快设备上又白等 16 秒。
+# 设备实测（r457 升级）：postinst 里逐个 restart 后，各服务在
+# init 内部等前置依赖，45s 上限被逐个吃满 —— 安装耗时 135s，
+# 其中大部分是"等一个其实已经在起的服务"。
+#
+# 正确做法：**起一个、等一个就绪**，顺序与判据都来自
+# /usr/lib/nextgate/service-deps.conf（唯一事实源）。
+# 这个脚本就是那个编排器，供三处共用：
+#   · 包 postinst（安装/升级后）
+#   · install.sh（用户手动安装）
+#   · 排障时手动执行
+#
+# 开机路径不需要它：procd 按 START 顺序依次执行 init，
+# 每个 init 内部用 ng_svc_wait_deps 自己等前置。
+#
+# ===============================================================
+# 用法
+# ===============================================================
+#   nextgate-start-all [--quiet] [--force-restart]
+#
+#   --force-restart  已在运行也重启（**包 postinst 必须用**：
+#                    保证新二进制真正被加载）
+#
+# 返回 0 = 全部服务已启动（不保证每条链路健康，那是探测的事）
+# 返回 1 = 有服务未能就绪（已写 degraded 标记，日志有具体缺什么）
+# ===============================================================
+set -u
+
+QUIET=0
+FORCE=0
+for a in "$@"; do
+	case "$a" in
+	--quiet) QUIET=1 ;;
+	--force-restart) FORCE=1 ;;
+	esac
+done
+
+say() { [ "$QUIET" = 1 ] || echo "==> $*"; logger -t nextgate-init "$*"; }
+
+[ -f /usr/lib/nextgate/ready.sh ] || {
+	echo "nextgate-start-all: 缺少 /usr/lib/nextgate/ready.sh" >&2
+	exit 1
+}
+# shellcheck disable=SC1091
+. /usr/lib/nextgate/ready.sh
+
+CONF=/usr/lib/nextgate/service-deps.conf
+[ -f "$CONF" ] || {
+	echo "nextgate-start-all: 缺少依赖表 $CONF" >&2
+	exit 1
+}
+# shellcheck disable=SC1090
+. "$CONF"
+
+# 就绪上限：安装/升级场景不需要等满开机上限
+# （开机可以等 300s，装包时等 300s 等于"卡死"）
+MAX=${NG_START_ALL_MAX:-90}
+EVERY=${NG_READY_LOG_EVERY:-10}
+
+rc=0
+
+# 按依赖表顺序逐个启动 + 等待就绪
+for svc in $NG_SVC_ORDER; do
+	[ -x "/etc/init.d/$svc" ] || continue
+
+	# enable 保证重启后自启（漏掉会"这次装完能用，重启就没了"）
+	/etc/init.d/"$svc" enable 2>/dev/null
+
+	# 已在运行的服务默认不重启 —— 手工修复/排障时不该打断正在生效的规则。
+	#
+	# ★ 但**包安装/升级必须强制重启**（--force-restart）：
+	#   二进制换了却沿用旧进程 = "装上了但跑的还是旧代码"，这是本项目
+	#   最贵的缺陷形态（配置/版本看起来都对，行为没变）。
+	#   postinst 用 --force-restart；install.sh 与手工排障用默认（跳过）。
+	if [ "$FORCE" != 1 ] && /etc/init.d/"$svc" running >/dev/null 2>&1; then
+		say "$svc 已在运行，跳过重启"
+	else
+		say "启动 $svc"
+		/etc/init.d/"$svc" start >/dev/null 2>&1
+	fi
+
+	# 等它就绪后再启动下一个（判据同样来自依赖表）
+	ready=$(ng_svc_field "$svc" ready)
+	case "$ready" in
+	ubusready\|*)	# 竖线必须转义（|* 会匹配一切）
+		_rest="${ready#ubusready|}"
+		_obj="${_rest%%|*}"; _rest="${_rest#*|}"
+		_meth="${_rest%%|*}"; _rest="${_rest#*|}"
+		_fld="${_rest%%|*}"; _fb="${_rest#*|}"
+		if ng_ready_wait_ubus_ready "$_obj" "$_meth" "$_fld" \
+			"$MAX" "$EVERY" "$svc"; then
+			:
+		elif [ -n "$_fb" ] && ng_ready_wait_marker 5 "$EVERY" "$_fb" "$svc"; then
+			say "$svc：ubus 就绪接口不可用，已回退文件标记"
+		else
+			say "$svc 未在 ${MAX}s 内就绪"
+			rc=1
+		fi
+		;;
+	marker:*)
+		ng_ready_wait_marker "$MAX" "$EVERY" "${ready#marker:}" "$svc" || {
+			say "$svc 未在 ${MAX}s 内就绪"
+			rc=1
+		}
+		;;
+	ubus:*)
+		ng_ready_wait_objects "$MAX" "$EVERY" "${ready#ubus:}" || {
+			say "$svc 未在 ${MAX}s 内就绪（ubus 对象缺失）"
+			rc=1
+		}
+		;;
+	*)
+		# 没有判据：至少确认进程在跑，并明确告警（不假装成功）
+		if /etc/init.d/"$svc" running >/dev/null 2>&1; then
+			say "$svc 已启动（依赖表未给就绪判据，未做就绪确认）"
+		else
+			say "$svc 启动失败"
+			rc=1
+		fi
+		;;
+	esac
+done
+
+# ---- 升级时必须重启的附属服务 ----
+#
+# 为什么不能省：这些服务是常驻脚本/无状态采集器，**包升级不会自动重启它们**，
+# 于是继续执行旧代码（旧的列数/旧的解析逻辑），表现为"文件换了但行为没变"。
+# 设备实测：ng-stats-sampler 不重启时 TSV 一直写旧列数。
+for svc in ${NG_SVC_RESTART_ON_UPGRADE:-}; do
+	if [ -x "/etc/init.d/$svc" ]; then
+		/etc/init.d/"$svc" enable 2>/dev/null
+		/etc/init.d/"$svc" restart >/dev/null 2>&1
+		say "$svc 已重启（让新脚本生效）"
+	fi
+done
+
+[ "$rc" -eq 0 ] && say "全部服务已就绪"
+exit "$rc"

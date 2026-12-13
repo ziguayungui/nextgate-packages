@@ -1,0 +1,204 @@
+#!/bin/sh
+# conn-attr-watchdog.sh —— 连接归属的独立看门狗（A23，2026-11-22）
+#
+# ===============================================================
+# 定位：fail-open 是"可用性降级"，不是关闭 connattr
+# ===============================================================
+# 正常：worker 健康 → 保护由 worker 按容量决定（HWM/LWM/confirm）
+# 故障：worker 卡死/退出超过阈值 → 本脚本**只摘除 protect 的 drop 规则**，
+#       归属 map 与恢复规则**保持不动** → 已有连接继续按原归属；
+#       新连接退化为"按包意图"（我们不承诺其粘性）。
+# 恢复：worker 重新健康 **且** 连续确认 **且** 容量满足 → 退出 forced_open，
+#       保护权交回 worker（不是 watchdog 直接恢复保护）。
+#
+# ===============================================================
+# 为什么必须独立进程
+# ===============================================================
+# 一个卡死的 worker 无法解除自己的保护规则 —— 必须由外部进程判死。
+# 所以本脚本作为**独立 procd 实例**运行，与 worker 互不依赖。
+#
+# ===============================================================
+# 故障判定（不只看 PID）
+# ===============================================================
+#   · worker 进程是否存在（/var/run/conn-attr-worker.lock 里的 pid 是否活着）
+#   · 状态文件 /var/run/conn-attr.status 的 mtime 是否超过 stale 阈值
+#   · 状态文件里的 time 字段是否合理（不是未来时间、不是 0）
+#   · 当前 protect 规则是否存在
+# SIGSTOP 场景证明：只看 PID 存在是不够的。
+#
+# ===============================================================
+# 状态机
+# ===============================================================
+#   NORMAL         worker 健康，保护由 worker 控制
+#   PROTECT        worker 健康且 protect 生效（由 worker 决定，watchdog 只观测）
+#   WORKER_UNHEALTHY 检测到心跳失效，等待超时（避免瞬时抖动）
+#   FORCED_OPEN   已摘除 protect（fail-open），等 worker 恢复
+#   RECOVERING    worker 恢复中，连续确认满足后回到 NORMAL
+#
+# 状态写入 /var/run/conn-attr.watchdog：
+#   state=... worker_state=... protect_state=... protect_reason=...
+#   last_heartbeat=... last_transition=... unhealthy_count=... forced_since=...
+#
+# ===============================================================
+# 参数
+# ===============================================================
+#   --interval 1        轮询间隔（秒）
+#   --stale 15          心跳失效阈值（秒，状态文件 mtime 超过即 unhealthy）
+#   --fail-timeout 20   持续 unhealthy 超过该值才摘 protect（避免抖动）
+#   --recover-confirm 5 恢复需连续健康确认次数
+# ===============================================================
+set -u
+INTERVAL="${INTERVAL:-1}"
+STALE="${STALE:-15}"
+FAIL_TIMEOUT="${FAIL_TIMEOUT:-20}"
+RECOVER_CONFIRM="${RECOVER_CONFIRM:-5}"
+STARTUP_GRACE="${STARTUP_GRACE:-20}"
+TBL="${TBL:-ngtconn}"
+LOCK=/var/run/conn-attr-worker.lock
+STATUS=/var/run/conn-attr.status
+WSTATUS=/var/run/conn-attr.watchdog
+SELF_LOCK=/var/run/conn-attr-watchdog.lock
+ALERT_TAG=nextgate-connattr
+
+log() { echo "[$(date +%H:%M:%S)] $*"; logger -t "$ALERT_TAG" "watchdog: $*"; }
+# 告警行统一前缀 connattr-alert:，供外部监控/syslog 匹配（评审要求"告警可达"）
+alert() { echo "[$(date +%H:%M:%S)] ALERT $*"; logger -t "$ALERT_TAG" "connattr-alert: $*"; }
+
+while [ $# -gt 0 ]; do
+	case "$1" in
+	--interval) INTERVAL="$2"; shift 2 ;;
+	--stale) STALE="$2"; shift 2 ;;
+	--fail-timeout) FAIL_TIMEOUT="$2"; shift 2 ;;
+	--recover-confirm) RECOVER_CONFIRM="$2"; shift 2 ;;
+	--startup-grace) STARTUP_GRACE="$2"; shift 2 ;;
+	-h|--help) sed -n '2,40p' "$0"; exit 0 ;;
+	*) echo "未知参数: $1" >&2; exit 2 ;;
+	esac
+done
+
+single_instance() {
+	if [ -f "$SELF_LOCK" ]; then
+		_p=$(cat "$SELF_LOCK" 2>/dev/null)
+		[ -n "$_p" ] && kill -0 "$_p" 2>/dev/null && { log "已有 watchdog（pid=$_p），退出"; exit 0; }
+	fi
+	echo $$ > "$SELF_LOCK"
+}
+cleanup() { rm -f "$SELF_LOCK"; }
+trap cleanup EXIT INT TERM
+single_instance
+
+now() { date +%s; }
+mtime() { date -r "$1" +%s 2>/dev/null || echo 0; }
+
+worker_alive() {
+	[ -f "$LOCK" ] || return 1
+	_p=$(cat "$LOCK" 2>/dev/null)
+	[ -n "$_p" ] && kill -0 "$_p" 2>/dev/null
+}
+
+heartbeat_ok() {
+	[ -f "$STATUS" ] || return 1
+	_age=$(( $(now) - $(mtime "$STATUS") ))
+	[ "$_age" -le "$STALE" ] || return 1
+	# 时间字段合理性：不能是未来、不能为 0
+	_t=$(sed -n 's/.*time=\([0-9]*\).*/\1/p' "$STATUS" 2>/dev/null | head -1)
+	[ -n "${_t:-}" ] || return 1
+	[ "$_t" -gt 0 ] || return 1
+	[ "$_t" -le $(( $(now) + 5 )) ] || return 1
+	return 0
+}
+
+protect_rules() {
+	nft list chain inet "$TBL" protect_pre 2>/dev/null | grep -c 'comment "protect_drop"'
+}
+
+force_open() {
+	_reason="$1"
+	_n=$(protect_rules)
+	[ "$_n" -eq 0 ] && return 0
+	for h in $(nft -a list chain inet "$TBL" protect_pre 2>/dev/null \
+			| grep -F 'comment "protect_drop"' | grep -oE 'handle [0-9]+' | awk '{print $2}'); do
+		nft delete rule inet "$TBL" protect_pre handle "$h" 2>/dev/null
+	done
+	log "FAIL-OPEN：摘除 $_n 条 protect 规则（原因=$_reason）；归属 map 与恢复规则保持不变"
+}
+
+write_state() { # $1=state $2=worker_state $3=protect_state $4=reason
+	cat > "$WSTATUS.tmp" <<EOF
+state=$1
+worker_state=$2
+protect_state=$3
+protect_reason=$4
+last_heartbeat=$(mtime "$STATUS" 2>/dev/null || echo 0)
+last_transition=$(now)
+unhealthy_count=${UNHEALTHY:-0}
+forced_since=${FORCED_SINCE:-0}
+degraded_duration=${DEGRADED_SECONDS:-0}
+EOF
+	mv -f "$WSTATUS.tmp" "$WSTATUS" 2>/dev/null
+}
+
+STATE=NORMAL
+UNHEALTHY=0
+START_AT=$(now)
+FORCED_SINCE=0
+HEALTHY_STREAK=0
+DEGRADED_SECONDS=0
+
+log "watchdog 启动（interval=${INTERVAL}s stale=${STALE}s fail_timeout=${FAIL_TIMEOUT}s recover_confirm=${RECOVER_CONFIRM}）"
+write_state NORMAL unknown unknown none
+
+while :; do
+	if ! nft list table inet "$TBL" >/dev/null 2>&1; then
+		STATE=NORMAL; UNHEALTHY=0; FORCED_SINCE=0; HEALTHY_STREAK=0
+		write_state NORMAL absent absent table_missing
+		sleep "$INTERVAL"
+		continue
+	fi
+
+	alive=no; heartbeat_ok && alive=yes
+	prot_off=$(protect_rules)
+
+	if [ "$alive" = "yes" ]; then
+		UNHEALTHY=0
+		case "$STATE" in
+		FORCED_OPEN)
+			STATE=RECOVERING
+			HEALTHY_STREAK=1
+			log "worker 恢复：进入 RECOVERING（连续确认 ${HEALTHY_STREAK}/${RECOVER_CONFIRM}）"
+			;;
+		RECOVERING)
+			HEALTHY_STREAK=$((HEALTHY_STREAK + 1))
+			if [ "$HEALTHY_STREAK" -ge "$RECOVER_CONFIRM" ]; then
+				STATE=NORMAL; FORCED_SINCE=0
+				alert "recovered: 退出 fail-open，累计降级 ${DEGRADED_SECONDS}s"
+				DEGRADED_SECONDS=0
+			fi
+			;;
+		*)
+			STATE=$([ "$prot_off" -gt 0 ] && echo PROTECT || echo NORMAL)
+			;;
+		esac
+		write_state "$STATE" healthy "$([ "$prot_off" -gt 0 ] && echo on || echo off)" none
+	else
+		UNHEALTHY=$((UNHEALTHY + 1))
+		if [ "$STATE" = "NORMAL" ] || [ "$STATE" = "PROTECT" ]; then
+			STATE=WORKER_UNHEALTHY
+			log "worker 心跳失效（连续 ${UNHEALTHY} 次）→ WORKER_UNHEALTHY，等待 ${FAIL_TIMEOUT}s"
+		fi
+		# 启动宽限期内不摘保护（避免 watchdog 比 worker 先起来时误判）
+		if [ "$STATE" = "WORKER_UNHEALTHY" ] && [ "$UNHEALTHY" -ge "$FAIL_TIMEOUT" ] \
+			&& [ $(( $(now) - START_AT )) -ge "$STARTUP_GRACE" ]; then
+			STATE=FORCED_OPEN
+			FORCED_SINCE=$(now)
+			force_open "worker_stale"
+			alert "degraded: worker_stale（进入 FORCED_OPEN；归属 map 保持不变）"
+		fi
+		[ "$STATE" = "FORCED_OPEN" ] && DEGRADED_SECONDS=$((DEGRADED_SECONDS + INTERVAL))
+		# 已在 FORCED_OPEN 时保持；不重复摘除
+		write_state "$STATE" unhealthy "$([ "$prot_off" -gt 0 ] && echo on || echo off)" \
+			"$([ "$STATE" = "FORCED_OPEN" ] && echo worker_stale || echo pending)"
+	fi
+
+	sleep "$INTERVAL"
+done

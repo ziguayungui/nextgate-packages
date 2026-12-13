@@ -1,0 +1,140 @@
+#!/bin/sh
+# ng-trace —— 实时看「识别过程」的日志（域名 / IP / 应用 / 分类 / 决策）
+#
+# ===============================================================
+# 用户诉求
+# ===============================================================
+#   "我想能够实时打印的那种日志，我可以通过日志实时对比访问的域名，
+#    IP，识别为什么应用了，什么分类等等信息。"
+#
+# 底层是 sidecar 的 idtrace 日志（uci nextgate.system.ident_trace）。
+# 本脚本只是把开关、查看、过滤三件事做到一条命令里。
+#
+# ===============================================================
+# 用法
+# ===============================================================
+#   ng-trace                 # 开启并实时跟随（默认，Ctrl-C 退出）
+#   ng-trace -s 10           # 开启并采样 1/10（高频时用，避免刷屏）
+#   ng-trace -f              # 只跟随，不改变开关
+#   ng-trace -n 50           # 打印最近 50 条后退出
+#   ng-trace -d douyin       # 只显示 domain 含 douyin 的行
+#   ng-trace -a bilibili     # 只显示 app 含 bilibili 的行
+#   ng-trace -c video        # 只显示 class 含 video 的行
+#   ng-trace -v              # 只显示 verdict=skip（"为什么没变"）
+#   ng-trace off             # 关闭追踪
+#
+# 日志字段（一行一条，便于 grep/awk）：
+#   ip=目的IP  app=应用名(app_id)  class=分类(class_id)  conf=置信度
+#   src=来源(dns|sni|ndpi|domain|manual)  domain=域名
+#   verdict=new|update|skip|reject
+#
+# verdict 的含义（这是排查关键）：
+#   new     首次写入识别表
+#   update  覆盖了旧值（新来源更优）
+#   skip    新结果被仲裁拒绝 —— "我看到识别成 A，为什么 map 里还是 B"
+#   reject  地址非法被拒（内网/保留），不是错误
+# ===============================================================
+set -u
+
+SAMPLE=""
+FOLLOW=1
+NO_TOUCH=0
+COUNT=""
+F_DOMAIN=""
+F_APP=""
+F_CLASS=""
+F_VERDICT=""
+
+usage() {
+	sed -n '2,40p' "$0" | sed 's/^# \{0,1\}//'
+	exit 2
+}
+
+# 解析参数
+while [ $# -gt 0 ]; do
+	case "$1" in
+	off)        ubus call nextgate.ident set_trace '{"on":0}' >/dev/null 2>&1
+	            echo "追踪已关闭"; exit 0 ;;
+	-s)         SAMPLE="$2"; shift 2 ;;
+	-f)         NO_TOUCH=1; shift ;;
+	-n)         COUNT="$2"; FOLLOW=0; shift 2 ;;
+	-d)         F_DOMAIN="$2"; shift 2 ;;
+	-a)         F_APP="$2"; shift 2 ;;
+	-c)         F_CLASS="$2"; shift 2 ;;
+	-v)         F_VERDICT="skip"; shift ;;
+	-h|--help)  usage ;;
+	*)          echo "未知参数: $1" >&2; usage ;;
+	esac
+done
+
+# ---- 开追踪（除非 -f）----
+if [ "$NO_TOUCH" = "0" ]; then
+	if [ -n "$SAMPLE" ]; then
+		ubus call nextgate.ident set_trace "{\"on\":1,\"sample\":$SAMPLE}" >/dev/null 2>&1
+	else
+		ubus call nextgate.ident set_trace '{"on":1}' >/dev/null 2>&1
+	fi
+fi
+
+# ---- 过滤（多条件 AND）----
+#
+# ★ 踩过两个坑，都必须记下来：
+#
+# 坑 1（切词）：第一版把条件拼成含空格的字符串再 for 循环按空格切，
+#   于是 "domain=[^ ]*github" 被切成 "domain=[^" 与 "]*github"，
+#   grep 报 bad regex "Missing ']'"。改用 [^[:space:]] 与逐条件串联。
+#
+# 坑 2（阻塞）★★ 这才是"ng-trace 没有任何输出"的真因：
+#   第二版写成 _out=$(cat) —— 命令替换会**等待 stdin 到 EOF**。
+#   而 logread -f 是永不结束的流，于是整个管道卡在 cat 里，
+#   一条都不会输出；只有在 Ctrl-C 之后才可能吐出积压的内容。
+#   更糟的是它"看起来在运行"（进程还在、无报错），
+#   用户完全无法判断是"没流量"还是"工具坏了"。
+#
+#   正确做法：跟随模式下**逐行处理**，绝不做整体缓冲。
+#   while read 每次读到一行就过滤并输出，天然适合流。
+#   代价：多条件 AND 时不能"先 cat 再多次 grep"，
+#   要在一次 read 里对同一行依次判断全部条件。
+filter_stream() {
+	while IFS= read -r _line; do
+		case "$_line" in
+		*idtrace*) : ;;
+		*) continue ;;
+		esac
+
+		if [ -n "$F_DOMAIN" ]; then
+			case "$_line" in
+			*"domain="*) : ;;
+			*) continue ;;
+			esac
+			printf '%s' "$_line" | grep -qE "domain=[^[:space:]]*$F_DOMAIN" || continue
+		fi
+		if [ -n "$F_APP" ]; then
+			printf '%s' "$_line" | grep -qE "app=[^[:space:]]*$F_APP" || continue
+		fi
+		if [ -n "$F_CLASS" ]; then
+			printf '%s' "$_line" | grep -qE "class=[^[:space:]]*$F_CLASS" || continue
+		fi
+		if [ -n "$F_VERDICT" ]; then
+			printf '%s' "$_line" | grep -qE "verdict=$F_VERDICT" || continue
+		fi
+
+		printf '%s\n' "$_line"
+	done
+}
+
+echo "=== 识别实时追踪（字段：ip / app / class / conf / src / domain / verdict）==="
+echo "    Ctrl-C 退出。只跟随不改变开关用: ng-trace -f"
+echo ""
+
+if [ -n "$COUNT" ]; then
+	# 有限输入：可以安全地整体缓冲后取尾部
+	logread | grep idtrace | tail -n "$COUNT" | filter_stream
+	exit 0
+fi
+
+if [ "$FOLLOW" = "1" ]; then
+	# ★ 必须逐行流式处理 —— filter_stream 用 while read，
+	# 不会等 EOF，所以 logread -f 的每一行都能立即出来。
+	logread -f 2>/dev/null | filter_stream
+fi

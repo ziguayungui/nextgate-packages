@@ -1,0 +1,148 @@
+#!/bin/sh
+# ng-wan-status —— WAN 运行状态（CLI 版，2026-11-22）
+#
+# ===============================================================
+# 为什么是 CLI 而不是 LuCI
+# ===============================================================
+# 用户明确：LuCI 不是重点，不愿投入界面测试。
+# 于是把"运行状态"做成命令行视图：
+#   · 与 LuCI 页面**同一数据源**（nextgate.diag status / nextgate.wan drain_status）
+#   · 可用 --check 做自动化验收（替代"打开页面看一眼"）
+#   · 不依赖浏览器、不依赖 rpcd ACL
+#
+# ===============================================================
+# 输出内容（严格按 P0.5 边界：只 WAN 侧）
+# ===============================================================
+#   · 出口健康（ACTIVE/DEGRADED/PROBING/DEAD）
+#   · 接口 / 是否默认出口 / 是否在负载组
+#   · 故障切换（默认/活动出口、回退中、切换次数、原因）
+#   · draining（出口、开始时间、已持续）
+# **不含**：连接归属条数（公共连接属性）、策略命中（Policy）、DPI 统计（DPI）
+#
+# 用法：
+#   ng-wan-status            人类可读视图
+#   ng-wan-status --check    自动化验收（异常返回非 0）
+#   ng-wan-status --json     机器可读摘要
+# ===============================================================
+set -u
+
+J() { printf '%s' "$1" | jsonfilter -e "$2" 2>/dev/null; }
+
+diag_json() { ubus call nextgate.diag status 2>/dev/null; }
+drain_json() { ubus call nextgate.wan drain_status 2>/dev/null; }
+
+mode="show"
+case "${1:-}" in
+--check) mode="check" ;;
+--json)  mode="json" ;;
+-h|--help) sed -n '2,30p' "$0"; exit 0 ;;
+"") ;;
+*) echo "未知参数: $1" >&2; exit 2 ;;
+esac
+
+D=$(diag_json)
+[ -n "$D" ] || { echo "✗ 取不到 nextgate.diag status（wan 未运行？）" >&2; exit 1; }
+R=$(drain_json)
+
+# 出口健康
+obs=$(J "$D" '@.outbound_health[*].outbound')
+sts=$(J "$D" '@.outbound_health[*].state_name')
+lnk_obs=$(J "$D" '@.links[*].outbound')
+lnk_ifs=$(J "$D" '@.links[*].ifname')
+def_ob=$(J "$D" '@.datapath_cfg.default_outbound')
+sw=$(J "$D" '@.failover.switch_count')
+act=$(J "$D" '@.failover.active_outbound')
+fb=$(J "$D" '@.failover.in_fallback')
+rs=$(J "$D" '@.failover.reason')
+drn=$(J "$R" '@.draining[*].outbound')
+
+if [ "$mode" = "json" ]; then
+	# 机器可读：把四项拼成 JSON（保持与页面一致的口径）
+	printf '{"outbound_health":['
+	first=1
+	set -- $obs
+	_sts=$(printf '%s\n' $sts)
+	i=0
+	for o in "$@"; do
+		i=$((i + 1))
+		s=$(printf '%s\n' "$_sts" | sed -n "${i}p")
+		[ $first -eq 0 ] && printf ','
+		first=0
+		printf '{"outbound":%s,"state":"%s"}' "$o" "${s:-UNKNOWN}"
+	done
+	printf '],"default_outbound":%s,"switch_count":%s,"active_outbound":%s,"in_fallback":%s,"reason":"%s","draining":[' \
+		"${def_ob:-0}" "${sw:-0}" "${act:-0}" "${fb:-false}" "${rs:-}"
+	first=1
+	for o in $drn; do
+		[ $first -eq 0 ] && printf ','
+		first=0
+		printf '%s' "$o"
+	done
+	printf ']}\n'
+	exit 0
+fi
+
+# 人类可读
+echo "=============================================================="
+echo "WAN 运行状态（$(date '+%F %T')）"
+echo "=============================================================="
+echo "出口:"
+printf '  %-4s %-8s %-10s %-6s %-8s\n' ID 接口 状态 默认 draining
+i=0
+for o in $obs; do
+	i=$((i + 1))
+	s=$(printf '%s\n' $sts | sed -n "${i}p")
+	ifn="-"
+	j=0
+	for lo in $lnk_obs; do
+		j=$((j + 1))
+		[ "$lo" = "$o" ] && ifn=$(printf '%s\n' $lnk_ifs | sed -n "${j}p")
+	done
+	df=""
+	[ "${def_ob:-0}" = "$o" ] && df="是"
+	dr=""
+	for d in $drn; do
+		[ "$d" = "$o" ] && dr="draining"
+	done
+	printf '  %-4s %-8s %-10s %-6s %-8s\n' "$o" "$ifn" "${s:-?}" "$df" "$dr"
+done
+
+echo ""
+echo "故障切换:"
+echo "  默认出口=${def_ob:-?}  活动出口=${act:-?}  回退中=${fb:-?}  切换次数=${sw:-0}"
+echo "  原因=${rs:-（无）}"
+
+echo ""
+echo "draining:"
+if [ -n "$drn" ]; then
+	for d in $drn; do echo "  出口 $d 正在排空（禁止新连接，存量按原归属）"; done
+else
+	echo "  （无）"
+fi
+
+if [ "$mode" = "check" ]; then
+	echo ""
+	fail=0
+	[ -n "$obs" ] || { echo "  ✗ 出口健康表为空"; fail=1; }
+	[ -n "${def_ob:-}" ] || { echo "  ✗ 缺 default_outbound"; fail=1; }
+	[ -n "${sw:-}" ] || { echo "  ✗ 缺 switch_count"; fail=1; }
+	case "${fb:-}" in true|false) ;; *) echo "  ✗ in_fallback 取值异常: ${fb:-}"; fail=1 ;; esac
+	[ -n "$R" ] || { echo "  ✗ 取不到 drain_status"; fail=1; }
+	# 状态值必须都在已知集合内
+	while IFS= read -r s; do
+		[ -z "$s" ] && continue
+		case "$s" in
+		ACTIVE|DEGRADED|PROBING|DEAD|UNKNOWN) ;;
+		*) echo "  ✗ 未知状态值: $s"; fail=1 ;;
+		esac
+	done <<EOF
+$sts
+EOF
+	if [ "$fail" -eq 0 ]; then
+		echo "PASS: WAN 状态字段完整且取值合法"
+		exit 0
+	fi
+	echo "FAIL: WAN 状态异常（见上）"
+	exit 1
+fi
+exit 0

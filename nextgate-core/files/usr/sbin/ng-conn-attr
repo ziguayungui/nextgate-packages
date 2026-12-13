@@ -1,0 +1,309 @@
+#!/bin/sh
+# conn-attr.sh —— 连接级出口归属（第一版实现，2026-11-21）
+#
+# ===============================================================
+# 它做什么
+# ===============================================================
+# 按决策 81/83/84 实现"连接归属"的 nft 侧：
+#   · 权威存储：动态 map（四元组 → mark 快照）
+#   · 固化：新连接把当时的 skb mark 存进去
+#   · 恢复：后续包（含回程，用交换操作数）从 map 恢复 mark
+#   · NAT：prerouting 存 NAT 前键、postrouting 存 NAT 后键（决策 83）
+#   · 复用防护（决策 84）：
+#       TCP ：SYN(非 ACK) = 明确新连接 → 覆盖；非 SYN 的 new = CT 丢失 → 保留
+#       UDP ：无 SYN，用 @recent 近活跃集合判断；在集合内=CT 丢失→保留，否则=复用→覆盖
+#
+# ===============================================================
+# 现状与边界（必须知道）
+# ===============================================================
+# · 恢复是**全值**（map 存的是整份 mark 快照）。这是 CONNMARK 式"快照恢复"，
+#   能保住建立连接时其他位的样子；但若将来有模块**逐包**改其他位，会被快照覆盖。
+#   → 决策 81 的 C2（整 mark 可覆盖）仍未被批准，启用其他位消费前必须复核此实现。
+# · TCP/UDP 各一张 map：nft 拼接类型里放协议字段不可用（实测 inet_proto/meta l4proto 都失败）。
+# · ICMP 不纳入（决策 84）。
+#
+# ★ 2026-11-21 实测限制（重要）：
+#   1. nft 的 `update` 对**已存在元素只刷新超时，不覆盖值**
+#      （实测 expires 变化而值不变）
+#   2. 规则里 `delete @map { key }` 不被支持（Invalid argument）
+#   → 因此"复用时覆盖归属"**不能**在 nft 数据路径完成。
+#   分工改为：
+#     · 每包：nft 负责 store（仅新增）/ restore / touch（快路径）
+#     · 复用纠正：命中"!= @recent"时把当前意图写入 @pending4*，
+#       由用户态脚本 conn-attr-apply.sh 做 delete + add 覆盖（低频）
+#   pending 为空时用户态什么都不做，稳态零开销。
+#
+# 用法：
+#   ./conn-attr.sh install [--lan br-lan] [--grace 30s] [--size 65536]
+#   ./conn-attr.sh status
+#   ./conn-attr.sh remove
+#
+# 必须在路由器上以 root 运行。
+# ===============================================================
+set -u
+
+LAN="${LAN:-br-lan}"
+GRACE="${GRACE:-30s}"
+SIZE="${SIZE:-65536}"
+TIMEOUT="${TIMEOUT:-2h}"
+TBL="${TBL:-ngtconn}"
+
+usage() {
+	cat <<EOF
+用法: $0 {install|validate|status|remove} [--lan IF] [--grace 30s] [--size N] [--timeout 2h]
+当前: LAN=$LAN GRACE=$GRACE SIZE=$SIZE TIMEOUT=$TIMEOUT
+EOF
+}
+
+# 生成"存快照"规则（$1=proto $2=map $3=方向表达式）
+gen_store() {
+	_p="$1"; _m="$2"; _dir="$3"
+	if [ "$_p" = "tcp" ]; then
+		# TCP：SYN(非 ACK) = 明确新连接 → 覆盖
+		echo "tcp flags & (syn|ack) == syn update @$_m { ip saddr . tcp sport . ip daddr . tcp dport : meta mark } counter comment ${_p}_store_syn"
+	else
+		# UDP：不在 @recent 内 = 视为复用 → 覆盖
+		echo "ip saddr . udp sport . ip daddr . udp dport != @recent_u update @$_m { ip saddr . udp sport . ip daddr . udp dport : meta mark } counter comment ${_p}_store_reuse"
+	fi
+}
+
+	table_exists() { nft list table inet "$TBL" >/dev/null 2>&1; }
+
+	timeout_secs() {
+		case "$1" in
+		*h) echo $(( ${1%h} * 3600 )) ;;
+		*m) echo $(( ${1%m} * 60 )) ;;
+		*s) echo "${1%s}" ;;
+		*)  echo "$1" ;;
+		esac
+	}
+
+	object_block() {
+		sed -n "/^[[:space:]]*$1 {/,/^[[:space:]]*}/p"
+	}
+
+	validate_table() {
+		_cur=$(nft -s -t -T -y list table inet "$TBL" 2>/dev/null) || return 1
+		[ -n "$_cur" ] || return 1
+		_tmo=$(timeout_secs "$TIMEOUT"); _grace=$(timeout_secs "$GRACE")
+
+		for _o in "map c4t" "map c4u"; do
+			_b=$(printf '%s\n' "$_cur" | object_block "$_o")
+			printf '%s\n' "$_b" | grep -Fq "type ipv4_addr . inet_service . ipv4_addr . inet_service : mark" || return 1
+			printf '%s\n' "$_b" | grep -Fq "size $SIZE" || return 1
+			printf '%s\n' "$_b" | grep -Fq "flags dynamic,timeout" || return 1
+			printf '%s\n' "$_b" | grep -Fq "timeout ${_tmo}s" || return 1
+		done
+		for _o in "set seen4t" "set seen4u"; do
+			_b=$(printf '%s\n' "$_cur" | object_block "$_o")
+			printf '%s\n' "$_b" | grep -Fq "type ipv4_addr . inet_service . ipv4_addr . inet_service" || return 1
+			printf '%s\n' "$_b" | grep -Fq "size $SIZE" || return 1
+			printf '%s\n' "$_b" | grep -Fq "flags dynamic,timeout" || return 1
+			printf '%s\n' "$_b" | grep -Fq "timeout ${_tmo}s" || return 1
+		done
+		for _o in "map pending4t" "map pending4u"; do
+			_b=$(printf '%s\n' "$_cur" | object_block "$_o")
+			printf '%s\n' "$_b" | grep -Fq "type ipv4_addr . inet_service . ipv4_addr . inet_service : mark" || return 1
+			printf '%s\n' "$_b" | grep -Fq "size 4096" || return 1
+			printf '%s\n' "$_b" | grep -Fq "flags dynamic,timeout" || return 1
+			printf '%s\n' "$_b" | grep -Fq "timeout 60s" || return 1
+		done
+		_b=$(printf '%s\n' "$_cur" | object_block "set recent_u")
+		printf '%s\n' "$_b" | grep -Fq "type ipv4_addr . inet_service . ipv4_addr . inet_service" || return 1
+		printf '%s\n' "$_b" | grep -Fq "size $SIZE" || return 1
+		printf '%s\n' "$_b" | grep -Fq "flags dynamic,timeout" || return 1
+		printf '%s\n' "$_b" | grep -Fq "timeout ${_grace}s" || return 1
+
+		printf '%s\n' "$_cur" | grep -Fq "type filter hook prerouting priority -152; policy accept;" || return 1
+		printf '%s\n' "$_cur" | grep -Fq "type filter hook postrouting priority 101; policy accept;" || return 1
+		printf '%s\n' "$_cur" | grep -Fq "type filter hook prerouting priority -153; policy accept;" || return 1
+		# 每条规则必须带 comment；无 comment 的未知规则视为结构不匹配
+		for _ch in pre post protect_pre; do
+			_b=$(printf '%s\n' "$_cur" | object_block "chain $_ch")
+			_bad=$(printf '%s\n' "$_b" | grep -vE '^[[:space:]]*(type filter hook|}|chain [A-Za-z0-9_]+ \{|table inet .*\{)' | grep -v '^[[:space:]]*$' | grep -vc 'comment')
+			[ "${_bad:-0}" -eq 0 ] || return 1
+		done
+		# 规则集合与接口绑定必须完全一致（注释名逐项比对，不允许多/少）
+		LIST=$(echo "$LAN" | tr ',' ' ')
+		_exp=/tmp/ng-conn-attr.exp.$$; _curc=/tmp/ng-conn-attr.cur.$$
+		: > "$_exp"
+		for _if in $LIST; do
+			for _c in tcp_reuse_pending udp_reuse_pending tcp_store_syn udp_store_new tcp_restore_fwd udp_restore_fwd tcp_store_post udp_store_post; do
+				printf '%s_%s\n' "$_c" "$_if" >> "$_exp"
+			done
+		done
+		printf 'udp_touch\n' >> "$_exp"
+		printf '%s\n' "$_cur" | grep -oE 'comment "[^"]+"' | sed 's/^comment "//; s/"$//' | sort > "$_curc"
+		sort "$_exp" > "${_exp}.s"
+		if ! cmp -s "${_exp}.s" "$_curc"; then
+			rm -f "$_exp" "${_exp}.s" "$_curc"
+			return 1
+		fi
+		rm -f "$_exp" "${_exp}.s" "$_curc"
+		return 0
+	}
+
+create_table() {
+
+	# 发起侧接口列表（逗号或空格分隔）：出站流用内网口，入站发布流用外网口
+	LIST=$(echo "$LAN" | tr ',' ' ')
+
+	nft add table inet $TBL
+
+	nft add map inet $TBL c4t "{ type ipv4_addr . inet_service . ipv4_addr . inet_service : mark; flags dynamic,timeout; timeout $TIMEOUT; size $SIZE; }"
+	nft add map inet $TBL c4u "{ type ipv4_addr . inet_service . ipv4_addr . inet_service : mark; flags dynamic,timeout; timeout $TIMEOUT; size $SIZE; }"
+
+	nft add set inet $TBL seen4t "{ type ipv4_addr . inet_service . ipv4_addr . inet_service; flags dynamic,timeout; timeout $TIMEOUT; size $SIZE; }"
+	nft add set inet $TBL seen4u "{ type ipv4_addr . inet_service . ipv4_addr . inet_service; flags dynamic,timeout; timeout $TIMEOUT; size $SIZE; }"
+
+	nft add map inet $TBL pending4t "{ type ipv4_addr . inet_service . ipv4_addr . inet_service : mark; flags dynamic; timeout 60s; size 4096; }"
+	nft add map inet $TBL pending4u "{ type ipv4_addr . inet_service . ipv4_addr . inet_service : mark; flags dynamic; timeout 60s; size 4096; }"
+
+	nft add set inet $TBL recent_u "{ type ipv4_addr . inet_service . ipv4_addr . inet_service; flags dynamic,timeout; timeout $GRACE; size $SIZE; }"
+
+	nft add chain inet $TBL pre '{ type filter hook prerouting priority -152; }'
+	nft add chain inet $TBL post '{ type filter hook postrouting priority 101; }'
+	nft add chain inet $TBL protect_pre '{ type filter hook prerouting priority -153; }'
+
+	mkdir -p /var/run
+	echo "$LIST" > /var/run/conn-attr.lan
+
+	# 每个发起侧接口各一份：pending → store → restore
+	for _if in $LIST; do
+		# TCP：SYN 且非 ACK（整字比较 != ack 会误收 SYN-ACK，见决策 96）
+		nft add rule inet $TBL pre "iifname $_if tcp flags & (syn|ack) == syn \
+			ip saddr . tcp sport . ip daddr . tcp dport @seen4t \
+			update @pending4t { ip saddr . tcp sport . ip daddr . tcp dport : meta mark } counter comment tcp_reuse_pending_$_if"
+		nft add rule inet $TBL pre "iifname $_if tcp flags & (syn|ack) == syn \
+			update @c4t { ip saddr . tcp sport . ip daddr . tcp dport : meta mark } \
+			update @seen4t { ip saddr . tcp sport . ip daddr . tcp dport } counter comment tcp_store_syn_$_if"
+		# ★ 2026-12-05：只在 mark==0 时还原。
+		#
+		# 原实现无条件 `meta mark set ... map @c4t`：nft 的 map 未命中
+		# 会把 mark 置 0 —— 而 BPF（数据面）已经在 ingress 写了
+		# outbound+app_id 的 mark，这里一覆盖就全没了。真机实测：
+		# prerouting 能看到 mark=0x103f8（111 包），postrouting 变 0，
+		# 于是 WAN egress 的 qdisc 把包全部分到默认类（上行整形失效）。
+		# 加 `meta mark 0` 前置条件后：已有 mark 的包不再被清，
+		# 真正丢了 mark 的包（本规则的用途）仍能恢复。
+		nft add rule inet $TBL pre "iifname $_if tcp dport != 0 meta mark 0 meta mark set \
+			ip saddr . tcp sport . ip daddr . tcp dport map @c4t counter comment tcp_restore_fwd_$_if"
+
+		# UDP：不在 @recent 内才写（回程由 iifname 排除）
+		nft add rule inet $TBL pre "iifname $_if ip saddr . udp sport . ip daddr . udp dport @seen4u \
+			ip saddr . udp sport . ip daddr . udp dport != @recent_u \
+			update @pending4u { ip saddr . udp sport . ip daddr . udp dport : meta mark } counter comment udp_reuse_pending_$_if"
+		nft add rule inet $TBL pre "iifname $_if ip saddr . udp sport . ip daddr . udp dport != @recent_u \
+			update @c4u { ip saddr . udp sport . ip daddr . udp dport : meta mark } \
+			update @seen4u { ip saddr . udp sport . ip daddr . udp dport } counter comment udp_store_new_$_if"
+		# UDP 同上：仅 mark==0 时还原，避免覆盖数据面写的 mark
+		nft add rule inet $TBL pre "iifname $_if udp dport != 0 meta mark 0 meta mark set \
+			ip saddr . udp sport . ip daddr . udp dport map @c4u counter comment udp_restore_fwd_$_if"
+
+		# postrouting（NAT 后视图）：同样按发起侧接口写
+		nft add rule inet $TBL post "iifname $_if tcp flags & (syn|ack) == syn \
+			update @c4t { ip saddr . tcp sport . ip daddr . tcp dport : meta mark } counter comment tcp_store_post_$_if"
+		nft add rule inet $TBL post "iifname $_if ip saddr . udp sport . ip daddr . udp dport != @recent_u \
+			update @c4u { ip saddr . udp sport . ip daddr . udp dport : meta mark } counter comment udp_store_post_$_if"
+	done
+
+	# recent 触达是全局的（按四元组判"近期活跃"），只装一次
+	nft add rule inet $TBL pre "udp dport != 0 update @recent_u { ip saddr . udp sport . ip daddr . udp dport } counter comment udp_touch"
+
+	echo "已安装连接归属规则（发起侧=${LIST} grace=$GRACE size=$SIZE timeout=$TIMEOUT）"
+	nft list table inet $TBL | sed -n '1,4p'
+}
+
+install() {
+	LIST=$(echo "$LAN" | tr ',' ' ')
+	if table_exists; then
+		if validate_table; then
+			mkdir -p /var/run
+			echo "$LIST" > /var/run/conn-attr.lan
+			echo "复用现有连接归属表（结构与配置校验通过）"
+			return 0
+		fi
+		echo "错误：现有 $TBL 表结构/配置不匹配，拒绝复用且不删除原表" >&2
+		return 1
+	fi
+	create_table || true
+	if ! validate_table; then
+		echo "错误：新建 $TBL 表校验失败，移除本次新建表" >&2
+		remove >/dev/null 2>&1 || true
+		return 1
+	fi
+	return 0
+}
+
+drain() { # 优雅回滚：停止新连接归属，保留已有连接的恢复规则
+	if ! nft list table inet $TBL >/dev/null 2>&1; then
+		echo "未安装，无需 drain"; return 0
+	fi
+	_n=0
+	for h in $(nft -a list table inet $TBL 2>/dev/null \
+			| grep -E 'comment "(tcp_store_syn|udp_store_new|tcp_reuse_pending|udp_reuse_pending|tcp_store_post|udp_store_post)' \
+			| grep -oE 'handle [0-9]+' | awk '{print $2}'); do
+		# handle 在各自链内唯一，按链名定位
+		ch=$(nft -a list table inet $TBL 2>/dev/null | grep -B50 "handle $h" | grep -E '^\s*chain ' | tail -1 | awk '{print $2}')
+		[ -n "$ch" ] && nft delete rule inet $TBL "$ch" handle "$h" 2>/dev/null && _n=$((_n + 1))
+	done
+	echo "已摘除 $_n 条写入规则：新连接不再建立归属，已有连接仍按 map 恢复"
+}
+
+status() {
+	if ! nft list table inet $TBL >/dev/null 2>&1; then
+		echo "未安装"
+		return 1
+	fi
+	echo "=== 规则计数（前 12 条）:"
+	nft -a list table inet $TBL 2>/dev/null | grep -E 'counter packets' | head -12 | sed 's/^[[:space:]]*/  /'
+	echo ""
+	echo "=== map 条目数:"
+	printf "  c4t: %s
+" "$(nft list map inet $TBL c4t 2>/dev/null | grep -c 'elements')"
+	printf "  c4u: %s
+" "$(nft list map inet $TBL c4u 2>/dev/null | grep -c 'elements')"
+	printf "  recent_u: %s
+" "$(nft list set inet $TBL recent_u 2>/dev/null | grep -c 'elements')"
+	printf "  pending4t: %s
+" "$(nft list map inet $TBL pending4t 2>/dev/null | grep -c 'elements')"
+	printf "  pending4u: %s
+" "$(nft list map inet $TBL pending4u 2>/dev/null | grep -c 'elements')"
+	printf "  seen4t: %s
+" "$(nft list set inet $TBL seen4t 2>/dev/null | grep -c 'elements')"
+	printf "  seen4u: %s
+" "$(nft list set inet $TBL seen4u 2>/dev/null | grep -c 'elements')"
+	if nft list chain inet $TBL protect_pre 2>/dev/null | grep -q 'comment "protect_drop"'; then
+		printf "  保护状态: **已开启**（新连接被拒绝）
+"
+	else
+		printf "  保护状态: 未开启
+"
+	fi
+}
+
+remove() {
+	nft delete table inet $TBL 2>/dev/null && echo "已移除连接归属规则" || true
+}
+
+cmd="${1:-}"
+shift 2>/dev/null || true
+while [ $# -gt 0 ]; do
+	case "$1" in
+	--lan) LAN="$2"; shift 2 ;;
+	--grace) GRACE="$2"; shift 2 ;;
+	--size) SIZE="$2"; shift 2 ;;
+	--timeout) TIMEOUT="$2"; shift 2 ;;
+	-h|--help) usage; exit 0 ;;
+	*) echo "未知参数: $1" >&2; exit 2 ;;
+	esac
+done
+
+case "$cmd" in
+install) install ;;
+validate) validate_table ;;
+drain) drain ;;
+status) status ;;
+remove) remove ;;
+*) usage; exit 2 ;;
+esac

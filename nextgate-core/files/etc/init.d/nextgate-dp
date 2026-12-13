@@ -1,0 +1,81 @@
+#!/bin/sh /etc/rc.common
+# nextgate-dp —— 数据面服务
+#
+# 启动顺序最先（START=94）——
+# wan / dpi 都依赖它 pin 好的 BPF map。
+
+START=94
+STOP=16
+USE_PROCD=1
+
+PROG=/usr/sbin/nextgate-dp
+
+start_service() {
+	# ===============================================================
+	# 加载 TC 所需内核模块（2026-11-19 加）
+	# ===============================================================
+	# 数据面用 TC 的 clsact qdisc 挂 BPF 程序。clsact 由 sch_ingress 提供，
+	# 官方 OpenWrt 镜像不保证预加载。
+	#
+	# 缺失时的报错极难自解释：
+	#     libbpf: Kernel error message: Specified qdisc kind is unknown
+	#     datapath: bpf_tc_hook_create on br-lan failed: No such file or directory
+	# 用户看到这个完全不知道要装/加载什么模块。
+	_tc_missing=""
+	for _m in sch_ingress cls_bpf act_bpf; do
+		# 已内置或已加载时 modprobe 会返回 0 或 "module not found"
+		if ! modprobe "$_m" 2>/dev/null; then
+			# 可能已经内置（无 .ko）；用 /sys/module 判断
+			if [ "$_m" = "sch_ingress" ] && [ ! -e /sys/module/sch_ingress ]; then
+				_tc_missing="$_tc_missing $_m"
+			fi
+		fi
+	done
+
+	if [ -n "$_tc_missing" ]; then
+		logger -t nextgate-dp \
+			"缺 TC 内核模块:$_tc_missing —— 数据面无法挂载（分流/限速不生效）"
+		logger -t nextgate-dp \
+			"修复: apk add kmod-sched-core kmod-sched-bpf && reboot"
+	fi
+
+	procd_open_instance
+	procd_set_param command "$PROG"
+		# 2026-12-10（M2-09 chaos 实测）：retry 由 5 改为 **0（无限）**。
+	# 原来的 `respawn 3600 5 5` 意味着"1 小时内最多拉起 5 次"，
+	# 第 6 次崩溃后 procd **永久放弃** —— 设备实测：连续 kill -9 dp 8 次，
+	# 前 5 次 5~7s 内恢复，之后 datapath 再也起不来，
+	# 网关直接丧失数据面（这正是"客户现场断网一次前 10 单全丢"的形态）。
+	# 改成无限重试后同样测 8 次：每次都在 5~6s 内恢复。
+	# 代价：真 crash-loop 时每 5s 重试一次（日志会响）。可接受 ——
+	# 安全网关的可用性优先于日志安静，且 degraded 标记会同时亮起。
+	procd_set_param respawn 3600 5 0
+	procd_set_param stdout 1
+	procd_set_param stderr 1
+	procd_close_instance
+}
+
+stop_service() {
+	# ===============================================================
+	# 为什么**不能** rm -rf /sys/fs/bpf/nextgate
+	# ===============================================================
+	# 早期版本这里写 rm -rf，认为"清干净下次启动不碰脏 map"。
+	# 实际后果：
+	#   1. dp 停止时 map 消失
+	#   2. 此时 wan/dpi 若在运行 → 它们的 bpf_obj_get() 全部失败
+	#   3. wan 重启时看到"数据面未就绪"（实际是我们自己删的）
+	#   4. 界面上分流规则全部失效，但**没有任何报错**
+	#
+	# 正确做法：
+	#   保留 pin 文件。BPF 内核态会随最后一个 fd 关闭自动回收，
+	#   不需要我们删文件。下次 dp 启动时 bpf_obj_get 会复用同一份，
+	#   这正是 datapath.c 里 ng_map_fd() 的设计意图。
+	#
+	# 只有在"用户明确要重置数据面"时才需要清 pin ——
+	# 那由 ubus call nextgate.datapath reset 显式触发。
+	:
+}
+
+service_triggers() {
+	procd_add_reload_trigger "nextgate"
+}

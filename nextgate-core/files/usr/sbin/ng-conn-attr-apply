@@ -1,0 +1,72 @@
+#!/bin/sh
+# conn-attr-apply.sh —— 消费 pending 队列，完成"复用覆盖"（P0-4，2026-11-21）
+#
+# ===============================================================
+# 为什么需要它
+# ===============================================================
+# 实测限制（写进 conn-attr.sh 头部）：
+#   · nft 的 update 对已存在元素只刷新超时，不覆盖值
+#   · 规则里 delete @map { key } 不被支持
+# 所以"复用四元组时用新意图覆盖旧归属"无法在数据路径完成。
+#
+# 分工：
+#   nft（每包）：store 新增 / restore / touch，命中复用判定时写 @pending4*
+#   本脚本（低频）：读 pending → delete 旧元素 → add 新元素 → 清 pending
+#
+# pending 为空时本脚本不做任何 nft 调用（稳态零开销）。
+#
+# 用法：
+#   ./conn-attr-apply.sh --once     # 处理一轮（测试用）
+#   ./conn-attr-apply.sh --loop N   # 处理 N 轮，每轮间隔 1s（演示用）
+# ===============================================================
+set -u
+TBL="${TBL:-ngtconn}"
+
+apply_map() { # $1=pending map  $2=目标 map  $3=proto
+	_p="$1"; _t="$2"; _proto="$3"
+	# 取 elements = { ... } 一行，去掉前缀后缀，再按 ", " 切分单个元素
+	# 键内部用 " . " 连接，所以 ", " 只会出现在元素之间（踩过：直接用 tr 会切坏）
+	_line=$(nft list map inet "$TBL" "$_p" 2>/dev/null | grep -E 'elements =' | head -1)
+	[ -z "$_line" ] && return 0
+	_body=$(printf '%s' "$_line" | sed 's/.*elements = { //; s/ }$//; s/,$//')
+	[ -z "$_body" ] && return 0
+
+	_old_ifs="$IFS"; IFS=','
+	for _el in $_body; do
+		IFS="$_old_ifs"
+		# 去掉首尾空格与 expires 段
+		_el=$(printf '%s' "$_el" | sed 's/^ *//; s/ *$//')
+		_key=$(printf '%s' "$_el" | sed 's/ expires.*//')
+		_val=$(printf '%s' "$_el" | grep -oE ': 0x[0-9a-f]+' | awk '{print $2}' | head -1)
+		if [ -z "$_key" ] || [ -z "$_val" ]; then
+			IFS=','
+			continue
+		fi
+		# 用户态允许删除+重加（规则里不行，见决策 85）
+		nft delete element inet "$TBL" "$_t" "{ $_key }" 2>/dev/null
+		nft add element inet "$TBL" "$_t" "{ $_key : $_val }" 2>/dev/null
+		nft delete element inet "$TBL" "$_p" "{ $_key }" 2>/dev/null
+		echo "  [$_proto] 覆盖 $_key → $_val"
+		IFS=','
+	done
+	IFS="$_old_ifs"
+}
+
+do_once() {
+	apply_map pending4t c4t tcp
+	apply_map pending4u c4u udp
+}
+
+case "${1:---once}" in
+--once) do_once ;;
+--loop)
+	n="${2:-5}"
+	i=0
+	while [ "$i" -lt "$n" ]; do
+		do_once
+		i=$((i + 1))
+		sleep 1
+	done
+	;;
+*) echo "用法: $0 [--once|--loop N]" >&2; exit 2 ;;
+esac

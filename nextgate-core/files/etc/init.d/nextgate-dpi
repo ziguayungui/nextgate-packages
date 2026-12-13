@@ -1,0 +1,218 @@
+#!/bin/sh /etc/rc.common
+# nextgate-dpi —— 应用识别服务
+#
+# 启动顺序最后（START=96）——
+# 依赖 dp 的数据面（读 ringbuf、写 app_map）与 wan 的出接口。
+
+START=96
+STOP=14
+USE_PROCD=1
+
+PROG=/usr/sbin/nextgate-dpi
+
+# 等待**基础 ubus 对象**就绪（2026-12-06 修正）
+#
+# 历史问题：原实现等 12 个 nextgate 对象，但其中 4 个
+# （nextgate.dpi/behavior/bstats/ident）是 **dpi 自己注册**的 ——
+# 启动前根本不可能出现，于是每次都要白等满 15s 才超时告警
+# （真机实测：dpi 注册对象被推迟 ~15s，自动化脚本误判"功能为零"）。
+#
+# 现在只等 dp/wan 提供的 8 个基础对象；且放在 procd 启动 dpi **之前**，
+# 保证 dpi 起来时数据面与策略已就绪（避免"数据面未就绪"降级误报）。
+BASE_OBJS="nextgate.datapath nextgate.wan nextgate.policy nextgate.diag \
+nextgate.lb nextgate.acl nextgate.term nextgate.dhcp"
+
+# 就绪判据统一走 /usr/lib/nextgate/ready.sh（2026-12-09，M0.6-F1）
+#
+# 为什么换掉原来的"15 次 sleep 1"：
+#   那是**固定秒数**判据，超时后只打一条 logger 就继续启动（fail-open）。
+#   竞品飞鱼分流为同一模式付过两次代价 —— V5.4.5「重启路由后服务无法自启动
+#   （网络拨号缓慢）」→ V7.4.2「网络质量不佳导致无法自动启动服务」，
+#   同一故障跨 6.5 个月修了两次。
+#   根因是判据错："慢"不等于"坏"。
+#
+# 新判据：
+#   ① 就绪 = 条件成立，不是等够 N 秒；
+#   ② 兜底上限默认 300s（可在 uci 覆盖），每 10s 打进度日志；
+#   ③ 真到上限 → 写 /tmp/nextgate-dpi.degraded + 明确告警（UbUS/UI 可读），
+#      仍继续启动（不 crash-loop），但**降级是可见的**，不是只在 logread 里。
+[ -f /usr/lib/nextgate/ready.sh ] && . /usr/lib/nextgate/ready.sh
+
+# uci 覆盖（缺省用 ready.sh 的默认值）
+_ng_ready_cfg()
+{
+	local v
+	v=$(uci -q get "nextgate.global.$1" 2>/dev/null)
+	[ -n "$v" ] && printf '%s' "$v"
+}
+
+_ready_max=$(uci -q get nextgate.global.ready_max_wait 2>/dev/null)
+[ -n "$_ready_max" ] && NG_READY_BASE_MAX="$_ready_max" NG_READY_DP_MAX="$_ready_max"
+
+# ★ 2026-12-09 设备实测补：**升级场景必须用更短的上界**。
+#
+# 现象：apk 的 post-upgrade 会按 dp → wan → dpi 顺序重启服务。实测某次
+# wan 在那次重启里没起来，于是 dpi 在 post-upgrade 里等满 300s ——
+# 表现为 `apk add` 卡住约 5 分钟。对用户来说这就是"安装挂了"，
+# **很可能直接断电**，而断电恰恰才是真正的变砖风险。
+#
+# 开机时可以等（慢拨号是正常场景）；升级时不能等太久：
+# apk 脚本是同步执行的，长时间无输出＝用户以为卡死。
+# 升级期间上限收紧到 45s，超时后仍写降级标记（可见、可排障），
+# 但不再让安装流程长时间无响应。
+if [ -n "${PKG_UPGRADE:-}" ] && [ -z "$_ready_max" ]; then
+	NG_READY_BASE_MAX=45
+	NG_READY_DP_MAX=45
+	logger -t nextgate-dpi \
+		"升级场景（PKG_UPGRADE=1）：就绪等待上限收紧到 ${NG_READY_BASE_MAX}s，避免安装无响应"
+fi
+
+wait_base_objects()
+{
+	if command -v ng_ready_wait_objects >/dev/null 2>&1; then
+		ng_ready_wait_objects "$NG_READY_BASE_MAX" "$NG_READY_LOG_EVERY" \
+			$BASE_OBJS
+		return $?
+	fi
+	# 兜底：ready.sh 缺失时退化到旧行为，但仍给足 60s（不是 15s）
+	local i=0
+	while [ "$i" -lt 60 ]; do
+		local missing=0 o
+		for o in $BASE_OBJS; do
+			ubus list "$o" >/dev/null 2>&1 || missing=$((missing + 1))
+		done
+		[ "$missing" -eq 0 ] && return 0
+		sleep 1
+		i=$((i + 1))
+	done
+	logger -t nextgate-dpi "警告：60s 后仍有基础对象未就绪（ready.sh 缺失，走兜底）"
+	return 1
+}
+
+_ng_load_datapack() {
+	_DP_PACK=/usr/lib/nextgate/nextgate-data.ngx
+	_DP_DIR=/usr/share/nextgate
+	_DP_STATE=/etc/nextgate-datapack.state
+	_DP_STAGING="$_DP_DIR/.staging"
+
+	if [ ! -x /usr/sbin/ng-datapack ] || [ ! -f "$_DP_PACK" ]; then
+		logger -t nextgate-dpi "缺特征库数据包或解包工具"
+		touch /run/nextgate-datapack-degraded
+		return 1
+	fi
+	mkdir -p "$_DP_DIR"
+	mountpoint -q "$_DP_DIR" || \
+		mount -t tmpfs -o mode=0700,size=64m tmpfs "$_DP_DIR" 2>/dev/null || {
+		logger -t nextgate-dpi "挂载特征库 tmpfs 失败"
+		touch /run/nextgate-datapack-degraded
+		return 1
+	}
+
+	rm -rf "$_DP_STAGING"
+	mkdir -p "$_DP_STAGING"
+	if NG_DATAPACK_STATE="$_DP_STATE" \
+		/usr/sbin/ng-datapack unpack "$_DP_PACK" "$_DP_STAGING"; then
+		# 同文件系统内逐文件 mv（短窗口）；失败不会留半写数据在正式目录
+		for _f in "$_DP_STAGING"/* "$_DP_STAGING"/.[!.]*; do
+			[ -e "$_f" ] || continue
+			mv -f "$_f" "$_DP_DIR"/ || { logger -t nextgate-dpi "数据搬入失败"; return 1; }
+		done
+		rmdir "$_DP_STAGING" 2>/dev/null
+		rm -f /run/nextgate-datapack-degraded
+		return 0
+	fi
+
+	rm -rf "$_DP_STAGING"
+	if [ -n "$(ls -A "$_DP_DIR" 2>/dev/null)" ]; then
+		logger -t nextgate-dpi "数据包校验失败，沿用上一份数据（降级运行）"
+		touch /run/nextgate-datapack-degraded
+		return 0
+	fi
+	logger -t nextgate-dpi "数据包校验失败且无旧数据"
+	touch /run/nextgate-datapack-degraded
+	return 1
+}
+
+start_service() {
+	# 2026-12-07（缺陷修复）：特征库数据包加载。
+	# - 编译期分离：本文件是 release 版（无 dev 旁路）；dev 构建安装 nextgate-dpi.dev；
+	# - 原子解包：先解到 .staging，成功后再搬入；
+	# - 降级：解包失败但有旧数据 → 沿用旧数据；无旧数据 → 记录降级并正常返回
+	#   （避免 procd crash-loop，同时 dpi 不启动，识别能力降级可观测）；
+	# - 防回滚：NG_DATAPACK_STATE 指向持久化状态文件。
+	if ! _ng_load_datapack; then
+		logger -t nextgate-dpi "特征库无可用数据：识别功能降级（dpi 不启动）"
+		return 0
+	fi
+
+
+	# 数据面就绪（2026-12-09 改为条件等待，见 ready.sh 头部）
+	#
+	# dpi 要读 events_ringbuf、写 app_map。数据面没就绪时这些操作
+	# 全部失败但**不报错**，表现是"识别不到任何应用"—— 极难排查。
+	#
+	# ★ 必须整数秒：busybox 关 FLOAT_DURATION 时 `sleep 0.5` 会静默失败，
+	#   导致宽限期实际归零（2026-12-01 实测踩过）。
+	#   详见 Docs/2026-11-22_待办_busybox小数秒依赖.md
+	if command -v ng_ready_wait_path >/dev/null 2>&1; then
+		ng_ready_wait_path "$NG_READY_DP_MAX" "$NG_READY_LOG_EVERY" \
+			/sys/fs/bpf/nextgate/app_map "数据面"
+	else
+		i=0
+		while [ $i -lt 60 ]; do
+			[ -e /sys/fs/bpf/nextgate/app_map ] && break
+			sleep 1
+			i=$((i + 1))
+		done
+		[ -e /sys/fs/bpf/nextgate/app_map ] || logger -t nextgate-dpi \
+			"数据面未就绪（nextgate-dp 未安装或未启动），识别功能降级"
+	fi
+
+	# 先等基础对象（dp/wan）就绪，再启动 dpi —— 避免 dpi 自己再等 10s
+	# M3（2026-12-09）：优先按依赖表等待（dp 就绪标记 + wan ubus 对象）；
+	# 表/helper 缺失时回退到原来的"8 个基础对象"等待（行为不变）。
+	if command -v ng_svc_wait_deps >/dev/null 2>&1; then
+		ng_svc_wait_deps nextgate-dpi || \
+			logger -t nextgate-dpi \
+				"前置服务未就绪（见 /tmp/nextgate-dpi.degraded），识别功能可能降级"
+	else
+		wait_base_objects
+	fi
+
+	procd_open_instance
+	procd_set_param command "$PROG"
+	# 2026-12-10（M2-12）：respawn 延时 5s → 2s。
+	# 判据要求"kill -9 后 5s 内无 stale 误判"，而实测 5s 延时
+	# 加上 dpi 自身启动（约 1s）共 6s，刚好超判据。
+	# 2s 延时下窗口约 3s，留出余量；retry 仍保持 5 次，
+	# 真正的 crash-loop 依然会被 procd 放弃（不会无限重试）。
+		# 2026-12-10（M2-09 chaos 实测）：retry 由 5 改为 **0（无限）**。
+	# 原来的 `respawn 3600 5 5` 意味着"1 小时内最多拉起 5 次"，
+	# 第 6 次崩溃后 procd **永久放弃** —— 设备实测：连续 kill -9 dp 8 次，
+	# 前 5 次 5~7s 内恢复，之后 datapath 再也起不来，
+	# 网关直接丧失数据面（这正是"客户现场断网一次前 10 单全丢"的形态）。
+	# 改成无限重试后同样测 8 次：每次都在 5~6s 内恢复。
+	# 代价：真 crash-loop 时每 5s 重试一次（日志会响）。可接受 ——
+	# 安全网关的可用性优先于日志安静，且 degraded 标记会同时亮起。
+	procd_set_param respawn 3600 2 0
+	procd_set_param stdout 1
+	procd_set_param stderr 1
+	procd_close_instance
+
+	# 每终端连接数限制（2026-12-04）
+	# 独立的轻量循环：每 10s 统计 conntrack，超限客户端由 nft 集合挡新连接。
+	procd_open_instance connlimit
+	procd_set_param command /usr/sbin/ng-connlimit
+	# 2026-12-10（M2-09）：同主实例，retry 5 → 0（无限）
+	procd_set_param respawn 3600 5 0
+	procd_close_instance
+
+}
+
+stop_service() {
+	:
+}
+
+service_triggers() {
+	procd_add_reload_trigger "nextgate"
+}

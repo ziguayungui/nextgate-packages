@@ -1,0 +1,18 @@
+{
+  "sha256": "17a1dd4f5cb619da4bf6107403a922356ff2fe058f3a6af26bde910bc6229815",
+  "magic": "NGISP1",
+  "version": 20261122,
+  "build_id": "56119fcfc78116d5",
+  "generated_at": "2026-12-13T19:50:02",
+  "source": "cn-isp.csv",
+  "source_url": "https://ftp.apnic.net/apnic/stats/apnic/delegated-apnic-latest",
+  "source_fetched_at": "20261122T152938Z",
+  "source_sha256": "81d9fa797ad8edca54dc19576b3c9d4af328eca44eb7727b3c75ad83d5272d88",
+  "classification_sha256": "f6dc498c01290cd98d4edd6013de6bbab9f9e071aef4761d316a6a9a81a7a9be",
+  "rules_version": 1,
+  "rules_sha256": "f8aa25642f18ff474593aac97d2cad0a269fcfbd13214b61a5fababf8883cf5a",
+  "ranges": 769,
+  "size_bytes": 43192,
+  "semantics": "registration-based operator attribution (NOT real routing ownership)",
+  "note": "运行期只读；未覆盖段返回 UNCLASSIFIED(isp_id=0)，不得猜测"
+}

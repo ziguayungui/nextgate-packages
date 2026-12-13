@@ -1,0 +1,170 @@
+#!/bin/sh /etc/rc.common
+# nextgate-connattr —— 连接级出口归属（nft 规则集 + 维护 worker）
+#
+# ===============================================================
+# 与数据面/识别服务的关系
+# ===============================================================
+#   · 数据面（nextgate-dp）负责在 TC ingress 写"候选意图"（skb mark 的 outbound 位）
+#   · 本服务负责**连接归属**：固化、恢复、复用纠正、容量保护
+#   · 两者都起来才有效；只有 dp 时，行为等价于"每包重新选路"
+#
+# 启动顺序放在 wan 之后（START=97）：
+# 需要 wan 的出口与策略就绪，否则固化进 map 的 outbound 可能指向未就绪的出口。
+#
+# ===============================================================
+# 默认关闭（enabled=0）
+# ===============================================================
+# 连接归属还没有完成生产验收（A21-3 / A20-3 / A22-3 边界 / protect 多口），
+# 因此默认不启用；由 UCI 显式打开。
+#
+# ===============================================================
+# 停止时的行为
+# ===============================================================
+# 停服务会删除 ngtconn 表 —— 即**放弃连接归属**。
+# 此时存量连接会退回"每包按 TC 意图"的行为，不会断流，但会失去粘性。
+# 这是有意的：留着规则但没有 worker，等于保护机制失效却以为还在。
+# ===============================================================
+START=97
+STOP=13
+USE_PROCD=1
+EXTRA_COMMANDS="emergency drain_stop"
+EXTRA_HELP="	emergency	立即移除归属规则（可能影响已有连接）
+	drain_stop	优雅回滚：等存量排空后再移除"
+
+PROG=/usr/sbin/ng-conn-attr-worker
+TBL=ngtconn
+
+cfg() { uci -q get "nextgate.connattr.$1"; }
+
+start_service() {
+	# M3（2026-12-09）：connattr 在 dp 的连接表上建 nft 映射，
+	# 因此必须等 dp 数据面就绪（表里 NG_SVC_NEEDS_nextgate-connattr=nextgate-dp）。
+	# 改造前它不等 —— dp 起晚时映射建在空表上，表现为"归属统计一直是 0"。
+	[ -f /usr/lib/nextgate/ready.sh ] && . /usr/lib/nextgate/ready.sh
+	if command -v ng_svc_wait_deps >/dev/null 2>&1; then
+		NG_READY_DEGRADED_MARK="${NG_READY_DEGRADED_MARK:-/tmp/nextgate-connattr.degraded}"
+		ng_svc_wait_deps nextgate-connattr || \
+			logger -t nextgate-connattr "前置服务未就绪，归属映射可能不完整"
+	fi
+
+	[ "$(cfg enabled)" = "1" ] || { logger -t nextgate-connattr "未启用（enabled!=1）"; return 0; }
+
+	# ★ flow offload 守卫（决策 77/102）
+	# 实测：开启 offload 后，已进 flowtable 的流量会**绕过** prerouting 逐包规则
+	# （T11：本段只见 8 包 vs 20 万），写 mark 也无法阻止 → 归属/回退/Kill Switch 全失效。
+	# OpenWrt 无法只排除"受管流量"，因此：offload 开启时**拒绝启动**，
+	# 而不是带着一半规则跑（那会让人误以为保护生效）。
+	_off=$(uci -q get firewall.@defaults[0].flow_offloading)
+	_hw=$(uci -q get firewall.@defaults[0].flow_offloading_hw)
+	if [ "$_off" = "1" ] || [ "$_hw" = "1" ]; then
+		logger -t nextgate-connattr \
+			"检测到 flow offload 已启用（flow_offloading=$_off hw=$_hw）：受管流量会被加速绕过逐包规则，拒绝启动。请先 uci set firewall.@defaults[0].flow_offloading=0 并重启防火墙。"
+		return 1
+	fi
+
+	# 发起侧接口列表：优先 UCI list initiator，否则 landev（逗号分隔）
+	LAND=$(uci -q get nextgate.connattr.initiator 2>/dev/null | tr '\n' ' ')
+	[ -z "$LAND" ] && LAND=$(cfg landev)
+	LAND="${LAND:-br-lan}"; LAND=$(echo "$LAND" | tr -s ' ' ',' | sed 's/^,//; s/,$//')
+	SIZE=$(cfg size);     SIZE="${SIZE:-65536}"
+	GRACE=$(cfg grace);   GRACE="${GRACE:-30s}"
+	TMO=$(cfg timeout);   TMO="${TMO:-2h}"
+	HWM=$(cfg hwm);       HWM="${HWM:-80}"
+	LWM=$(cfg lwm);       LWM="${LWM:-60}"
+	CONF=$(cfg confirm);  CONF="${CONF:-5}"
+	WD_STALE=$(cfg watchdog_stale);     WD_STALE="${WD_STALE:-15}"
+	WD_FAIL=$(cfg watchdog_fail_timeout); WD_FAIL="${WD_FAIL:-20}"
+	WD_CONF=$(cfg watchdog_confirm);    WD_CONF="${WD_CONF:-5}"
+	ALERT_INTERVAL=$(cfg alert_interval); ALERT_INTERVAL="${ALERT_INTERVAL:-30}"
+
+	# 安装规则集（幂等：内部先 remove）
+	if ! /usr/sbin/ng-conn-attr install --lan "$LAND" --grace "$GRACE" \
+			--size "$SIZE" --timeout "$TMO" >/dev/null 2>&1; then
+		logger -t nextgate-connattr "规则安装失败，服务不启动（避免半套规则）"
+		return 1
+	fi
+	logger -t nextgate-connattr "规则已安装（lan=$LAND size=$SIZE grace=$GRACE）"
+
+	procd_open_instance
+	procd_set_param command "$PROG" --interval 1 --hwm "$HWM" --lwm "$LWM" --confirm "$CONF"
+	# 2026-12-10（M2-09）：retry 5 → 0（无限），理由同 nextgate-dp
+	procd_set_param respawn 3600 5 0
+	procd_set_param stdout 1
+	procd_set_param stderr 1
+	procd_close_instance
+
+	# 告警判定（评审要求：启用前必须有告警通道；这里只负责发到 syslog，
+	# 传输与通知由外部监控负责）
+	procd_open_instance alert
+	procd_set_param command /usr/sbin/ng-conn-attr-alert --loop "$ALERT_INTERVAL"
+	# 2026-12-10（M2-09）：retry 5 → 0（无限），理由同 nextgate-dp
+	procd_set_param respawn 3600 5 0
+	procd_set_param stdout 1
+	procd_set_param stderr 1
+	procd_close_instance
+
+	# 独立看门狗（A23）：与 worker 互为独立实例，负责 worker 故障时的 fail-open。
+	# 它只摘 protect 的 drop 规则，不动归属 map —— 已有连接继续按原归属。
+	procd_open_instance watchdog
+	procd_set_param command /usr/sbin/ng-conn-attr-watchdog \
+		--interval 1 --stale "$WD_STALE" --fail-timeout "$WD_FAIL" --recover-confirm "$WD_CONF"
+	# 2026-12-10（M2-09）：retry 5 → 0（无限），理由同 nextgate-dp
+	procd_set_param respawn 3600 5 0
+	procd_set_param stdout 1
+	procd_set_param stderr 1
+	procd_close_instance
+}
+
+stop_service() {
+	# 快速停止（供 restart / 关机 / 启动失败回收使用）
+	# ★ 为什么不能在这里等排空：实测 restart 被 drain 循环阻塞（默认 300s），
+	#   导致 init 卡死、运维命令挂住。优雅回滚请显式用 `drain_stop`。
+	/usr/sbin/ng-conn-attr remove >/dev/null 2>&1
+	logger -t nextgate-connattr "规则已移除（快速停止）"
+}
+
+drain_stop() {
+	_dt=$(cfg drain_timeout); _dt="${_dt:-60}"
+	/usr/sbin/ng-conn-attr drain >/dev/null 2>&1
+	logger -t nextgate-connattr "进入 drain（新连接不再建立归属，存量继续恢复），最长 ${_dt}s"
+	_i=0
+	while [ "$_i" -lt "$_dt" ]; do
+		_n=$(nft list map inet ngtconn c4t 2>/dev/null | grep -oE '0x[0-9a-f]+' | wc -l)
+		_m=$(nft list map inet ngtconn c4u 2>/dev/null | grep -oE '0x[0-9a-f]+' | wc -l)
+		[ $(( ${_n:-0} + ${_m:-0} )) -eq 0 ] && break
+		sleep 1
+		_i=$((_i + 1))
+	done
+	/usr/sbin/ng-conn-attr remove >/dev/null 2>&1
+	logger -t nextgate-connattr "规则已移除（drain 后关闭，用时 ${_i}s）"
+}
+
+emergency() {
+	# 立即回滚：不等排空（评审要求明确告知可能影响已有连接）
+	kill -9 $(cat /var/run/conn-attr-worker.lock 2>/dev/null) 2>/dev/null
+	rm -f /var/run/conn-attr-worker.lock
+	/usr/sbin/ng-conn-attr remove >/dev/null 2>&1
+	logger -t nextgate-connattr "紧急回滚：规则已立即移除（存量连接可能受影响）"
+}
+
+service_triggers() {
+	procd_add_reload_trigger nextgate
+}
+
+# restart/reload：保留归属表，只重启 procd 实例。
+# 显式 stop/shutdown 仍走 stop_service（删除整表），语义不变。
+_restart_instances() {
+	_svc=$(basename "${basescript:-$initscript}")
+	procd_kill "$_svc" >/dev/null 2>&1
+}
+
+restart() {
+	procd_lock
+	_restart_instances
+	rc_procd start_service
+}
+
+reload_service() {
+	_restart_instances
+	rc_procd start_service
+}

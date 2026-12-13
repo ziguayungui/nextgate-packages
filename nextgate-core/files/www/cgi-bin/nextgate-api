@@ -1,0 +1,84 @@
+#!/bin/sh
+# nextgate-api —— D4 观测/配置网关（uhttpd CGI）。
+# 读端点：/status /policy /wan /dpi /obs?n= /metrics /util?dev=
+# 写端点：POST /set（当前支持 v6guard=N，body 或 query）
+# 鉴权（可选）：/etc/nextgate-api.token 非空时要求 ?token= 或 X-NG-Token。
+TOKF=/etc/nextgate-api.token
+if [ -s "$TOKF" ]; then
+	need=$(cat "$TOKF")
+	got=$(printf '%s' "${QUERY_STRING:-}" | sed -n 's/.*[?&]*token=\([^&]*\).*/\1/p')
+	[ -z "$got" ] && got="${HTTP_X_NG_TOKEN:-}"
+	if [ "$got" != "$need" ]; then
+		printf 'Status: 401 Unauthorized\r\nWWW-Authenticate: Token realm="nextgate"\r\nContent-Type: application/json\r\n\r\n{"error":"unauthorized"}'
+		exit 0
+	fi
+fi
+_METHOD="${REQUEST_METHOD:-GET}"
+P="${PATH_INFO:-/status}"
+case "$P" in
+	/obs)     CT="text/plain; charset=utf-8" ;;
+	/metrics) CT="text/plain; version=0.0.4; charset=utf-8" ;;
+	*)        CT="application/json" ;;
+esac
+printf 'Content-Type: %s\r\n\r\n' "$CT"
+case "$P" in
+	/status) ubus call nextgate.datapath status 2>/dev/null || echo '{"error":"datapath unavailable"}' ;;
+	/policy) ubus call nextgate.policy list 2>/dev/null || echo '{"error":"policy unavailable"}' ;;
+	/wan)    ubus call nextgate.wan list 2>/dev/null || echo '{"error":"wan unavailable"}' ;;
+	/dpi)    ubus call nextgate.dpi stats 2>/dev/null || echo '{"error":"dpi unavailable"}' ;;
+	/obs)
+		n=$(printf '%s' "${QUERY_STRING:-}" | sed -n 's/.*[?&]*n=\([0-9]\{1,5\}\).*/\1/p')
+		[ -z "$n" ] && n=20
+		ng-obs-history "$n" 2>&1 || echo "obs unavailable"
+		;;
+	/metrics)
+		S=$(ubus call nextgate.datapath status 2>/dev/null)
+		get() { printf '%s' "$S" | jsonfilter -e "@.stats.$1" 2>/dev/null; }
+		printf '# TYPE nextgate_pkts_total counter\n'
+		for k in pkts_total pkts_blocked marks_set app_verdict_hit app_route lb_hit \
+		         ratelimit_pass ratelimit_drop ratelimit_tail_fallback v6 v6_uncovered; do
+			v=$(get "$k"); printf 'nextgate_%s %s\n' "$k" "${v:-0}"
+		done
+		;;
+	/util)
+		d=$(printf '%s' "${QUERY_STRING:-}" | sed -n 's/.*[?&]*dev=\([A-Za-z0-9_.-]\{1,15\}\).*/\1/p')
+		[ -z "$d" ] && d=eth0
+		base="/sys/class/net/$d/statistics"
+		r1=$(cat "$base/rx_bytes" 2>/dev/null); t1=$(cat "$base/tx_bytes" 2>/dev/null)
+		if [ -z "$r1" ] || [ -z "$t1" ]; then echo '{"error":"no such device"}'; exit 0; fi
+		sleep 1
+		r2=$(cat "$base/rx_bytes" 2>/dev/null); t2=$(cat "$base/tx_bytes" 2>/dev/null)
+		sp=$(cat "/sys/class/net/$d/speed" 2>/dev/null); [ -z "$sp" ] && sp=0; [ "$sp" -lt 0 ] && sp=0
+		rbps=$(( (r2 - r1) * 8 )); tbps=$(( (t2 - t1) * 8 ))
+		if [ "$sp" -gt 0 ]; then util=$(( rbps * 10000 / (sp * 1000000) )); else util=0; fi
+		echo "{\"dev\":\"$d\",\"rx_bps\":$rbps,\"tx_bps\":$tbps,\"speed_mbps\":$sp,\"rx_util_centi_pct\":$util}"
+		;;
+	/set)
+		body=""
+		if [ "$_METHOD" = "POST" ]; then
+			body=$(cat)
+		fi
+		src="$body ${QUERY_STRING:-}"
+		vg=$(printf '%s' "$src" | sed -n 's/.*[& ]*v6guard=\([0-9]\{1,2\}\).*/\1/p')
+		if [ -z "$vg" ]; then
+			echo '{"error":"no supported op (expected v6guard=N)"}'
+			exit 0
+		fi
+		if [ "$vg" -gt 2 ]; then
+			echo '{"error":"v6guard must be 0..2"}'
+			exit 0
+		fi
+		printf '{"op":"v6_guard","mode":%s,"result":' "$vg"
+		ubus call nextgate.datapath v6_guard "{\"mode\":$vg}" 2>/dev/null || echo '{"status":"failed"}'
+		echo '}'
+		;;
+	/import)
+		body=""
+		if [ "$_METHOD" = "POST" ]; then body=$(cat); fi
+		if [ -z "$body" ]; then echo '{"error":"empty body (expect JSON {rules:[...]})"}'; exit 0; fi
+		printf '{"op":"policy_import","result":'
+		ubus call nextgate.policy import "$body" 2>/dev/null || echo '{"status":"failed"}'
+		echo '}'
+		;;
+	*) echo '{"error":"unknown endpoint","endpoints":["/status","/policy","/wan","/dpi","/obs","/metrics","/util","/set","/import"]}' ;;
+esac

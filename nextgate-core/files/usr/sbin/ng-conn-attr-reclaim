@@ -1,0 +1,289 @@
+#!/bin/sh
+# ng-conn-attr-reclaim —— outbound 编号回收检查与代际管理（A20，2026-11-21）
+# C2：safe mode —— 只有归属表可信、ready 有效、conntrack 完整且无存活引用才允许可回收。
+#
+# 退出码：
+#   0 = 可回收（仅 check/reclaim 在全部安全条件满足且 refcount=0）
+#   1 = 仍有引用（语义不变）
+#   2 = UNTRUSTED：表缺失/结构异常/ready 无效/conntrack 不可读/存活 tuple 缺归属
+#
+# 用法：
+#   ./conn-attr-reclaim.sh check <oid>
+#   ./conn-attr-reclaim.sh reclaim <oid>
+#   ./conn-attr-reclaim.sh consistency        # 只做表+conntrack 一致性（内部/worker）
+#   ./conn-attr-reclaim.sh gen
+#   ./conn-attr-reclaim.sh stale --valid 1,2
+set -u
+
+TBL="${TBL:-ngtconn}"
+GENFILE="${GENFILE:-/var/run/conn-attr.gen}"
+READY="${READY:-/var/run/conn-attr.ready}"
+STATUS="${STATUS:-/var/run/conn-attr.status}"
+PIDFILE="${PIDFILE:-/var/run/conn-attr-worker.lock}"
+LANFILE="${LANFILE:-/var/run/conn-attr.lan}"
+VALIDATE="${VALIDATE:-/usr/sbin/ng-conn-attr}"
+CTFILE="${CTFILE:-/proc/net/nf_conntrack}"
+TMPD=""
+
+die_untrusted() {
+	echo "UNTRUSTED: $*" >&2
+	[ -n "$TMPD" ] && rm -rf "$TMPD"
+	exit 2
+}
+
+cleanup() { [ -n "$TMPD" ] && rm -rf "$TMPD"; }
+trap cleanup EXIT INT TERM
+
+get_gen() { cat "$GENFILE" 2>/dev/null || echo 1; }
+bump_gen() {
+	_g=$(get_gen)
+	_n=$(( (_g + 1) & 0x7fffffff ))
+	[ "$_n" -eq 0 ] && _n=1
+	echo "$_n" > "$GENFILE"
+	echo "$_n"
+}
+
+count_refs() { # $1=map $2=oid
+	_map="$1"; _oid="$2"
+	_vals=$(nft list map inet "$TBL" "$_map" 2>/dev/null | grep -oE '0x[0-9a-f]+')
+	[ -z "$_vals" ] && { echo 0; return; }
+	_n=0
+	for _v in $_vals; do
+		_nv=$(( _v )); _o=$(( (_nv >> 16) & 255 ))
+		[ "$_o" -eq "$_oid" ] && _n=$((_n + 1))
+	done
+	echo "$_n"
+}
+
+# ---------------- 受管网段 / IP 匹配 ----------------
+
+ip_to_int() {
+	_oifs=$IFS; IFS=.; set -- $1; IFS=$_oifs
+	echo $(( ($1 << 24) | ($2 << 16) | ($3 << 8) | $4 ))
+}
+
+ip_in_net() { # $1=ip $2=cidr
+	_len=${2#*/}
+	_net=${2%/*}
+	_ipn=$(ip_to_int "$1") || return 1
+	_nn=$(ip_to_int "$_net") || return 1
+	if [ "$_len" -eq 0 ]; then
+		_mask=0
+	else
+		_mask=$(( (4294967295 << (32 - _len)) & 4294967295 ))
+	fi
+	[ $(( _ipn & _mask )) -eq $(( _nn & _mask )) ]
+}
+
+managed_nets() {
+	_lan=$(cat "$LANFILE" 2>/dev/null || echo br-lan)
+	for _if in $(printf '%s' "$_lan" | tr ',' ' '); do
+		ip -4 route show dev "$_if" 2>/dev/null \
+			| awk '$1 ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+\/[0-9]+$/ { print $1 }'
+	done | sort -u
+}
+
+ip_in_managed() { # $1=ip, $2=network list
+	_nets="$2"
+	[ -n "$_nets" ] || return 1
+	for _n in $_nets; do
+		ip_in_net "$1" "$_n" && return 0
+	done
+	return 1
+}
+
+# ---------------- 表 / ready / conntrack 一致性 ----------------
+
+cfg() { uci -q get "nextgate.connattr.$1" 2>/dev/null; }
+
+validate_table() {
+	_lan=$(cat "$LANFILE" 2>/dev/null || echo br-lan)
+	_grace=$(cfg grace); _grace="${_grace:-30s}"
+	_size=$(cfg size); _size="${_size:-65536}"
+	_tmo=$(cfg timeout); _tmo="${_tmo:-2h}"
+	"$VALIDATE" validate --lan "$_lan" --grace "$_grace" --size "$_size" --timeout "$_tmo" \
+		>/dev/null 2>&1 || die_untrusted "表结构/配置校验失败"
+}
+
+ready_valid() {
+	[ -f "$READY" ] || die_untrusted "ready 不存在"
+	_line=$(cat "$READY" 2>/dev/null)
+	case "$_line" in
+	*ready=1*) ;;
+	*) die_untrusted "ready 内容无效" ;;
+	esac
+	_pid=$(printf '%s\n' "$_line" | sed -n 's/.*pid=\([0-9][0-9]*\).*/\1/p')
+	[ -n "$_pid" ] && kill -0 "$_pid" 2>/dev/null || die_untrusted "ready pid 不在运行"
+	_lp=$(cat "$PIDFILE" 2>/dev/null)
+	[ "$_lp" = "$_pid" ] || die_untrusted "ready pid 与 worker PID 文件不一致"
+	_st=$(date -r "$STATUS" +%s 2>/dev/null)
+	[ -n "$_st" ] || die_untrusted "worker 状态心跳缺失"
+	_now=$(date +%s)
+	[ $((_now - _st)) -le 30 ] || die_untrusted "worker 心跳过期（>30s）"
+}
+
+parse_ct_strict() {
+	awk '
+function valid_ip(x,   a,n,i) {
+	n=split(x,a,".")
+	if (n != 4) return 0
+	for (i=1;i<=4;i++) {
+		if (a[i] !~ /^[0-9]+$/) return 0
+		if ((a[i]+0) > 255) return 0
+	}
+	return 1
+}
+function valid_port(x) {
+	return (x ~ /^[0-9]+$/ && (x+0) <= 65535)
+}
+function known_proto(p) {
+	return (p ~ /^(icmp|icmp6|sctp|dccp|gre|esp|ah|udplite|raw)$/)
+}
+BEGIN { bad=0 }
+/^[ \t]*$/ { next }
+{
+	line=$0
+	sub(/\r$/, "", line)
+	if (line ~ /^ipv6[ \t]/) next
+	if (line !~ /^ipv4[ \t]/) { bad=1; next }
+
+	ns=nd=nsp=ndp=0
+	for (i=1;i<=NF;i++) {
+		if ($i ~ /^src=/) s[++ns]=substr($i,5)
+		else if ($i ~ /^dst=/) d[++nd]=substr($i,5)
+		else if ($i ~ /^sport=/) sp[++nsp]=substr($i,7)
+		else if ($i ~ /^dport=/) dp[++ndp]=substr($i,7)
+	}
+	if ($3 != "tcp" && $3 != "udp") {
+		if (known_proto($3)) next
+		bad=1; next
+	}
+	if ($2 != "2" || ns != 2 || nd != 2 || nsp != 2 || ndp != 2) { bad=1; next }
+	if (!valid_ip(s[1]) || !valid_ip(d[1]) || !valid_ip(s[2]) || !valid_ip(d[2]) ||
+	    !valid_port(sp[1]) || !valid_port(dp[1]) || !valid_port(sp[2]) || !valid_port(dp[2])) {
+		bad=1; next
+	}
+	k1=s[1] " . " sp[1] " . " d[1] " . " dp[1]
+	k2=d[2] " . " dp[2] " . " s[2] " . " sp[2]
+	print k1 "\t" k2
+}
+END { exit (bad ? 1 : 0) }
+' "$CTFILE"
+}
+
+# 读取存活受管 conntrack tuple，并验证每条都有归属；失败即 UNTRUSTED
+consistency() {
+	TMPD=$(mktemp -d /tmp/ng-reclaim.XXXXXX) || die_untrusted "无法创建临时目录"
+	validate_table
+	_nets=$(managed_nets)
+	[ -n "$_nets" ] || die_untrusted "受管网段为空，无法确认范围"
+	[ -r "$CTFILE" ] || die_untrusted "conntrack 不可读"
+
+	parse_ct_strict > "$TMPD/ct.tsv" || die_untrusted "conntrack 记录不完整/非法"
+	for _m in c4t c4u; do
+		nft list map inet "$TBL" "$_m" 2>/dev/null \
+			| awk '
+			/elements = \{/ { in_elem=1 }
+			in_elem && /[0-9]/ {
+				line=$0
+				sub(/^.*elements = \{ */, "", line)
+				sub(/ expires[^:]*:/, " : ", line)
+				sub(/,$/, "", line)
+				gsub(/^[ \t]+/, "", line)
+				key=line
+				sub(/ : .*/, "", key)
+				if (key ~ / \. /) print key
+			}
+			in_elem && /^[ \t]*\}/ { exit }
+			' | sort -u > "$TMPD/$_m.keys" \
+			|| die_untrusted "归属表不可读（$_m）"
+	done
+
+	while IFS="	" read -r _k1 _k2; do
+		[ -n "$_k1" ] || continue
+		_src=${_k1%% . *}
+		ip_in_managed "$_src" "$_nets" || continue
+		if grep -Fqx "$_k1" "$TMPD/c4t.keys" 2>/dev/null ||
+		   grep -Fqx "$_k1" "$TMPD/c4u.keys" 2>/dev/null; then
+			continue
+		fi
+		if [ -n "$_k2" ] && { grep -Fqx "$_k2" "$TMPD/c4t.keys" 2>/dev/null ||
+		                        grep -Fqx "$_k2" "$TMPD/c4u.keys" 2>/dev/null; }; then
+			continue
+		fi
+		die_untrusted "存活受管 tuple 缺少归属: $_k1"
+	done < "$TMPD/ct.tsv"
+	rm -rf "$TMPD"; TMPD=""
+	return 0
+}
+
+# ---------------- 命令 ----------------
+
+usage() {
+	echo "用法: $0 {check <oid>|reclaim <oid>|consistency|gen|stale --valid 1,2}" >&2
+	exit 2
+}
+
+cmd="${1:-}"; shift 2>/dev/null || true
+oid=""
+VALID=""
+while [ $# -gt 0 ]; do
+	case "$1" in
+	--valid) VALID="$2"; shift 2 ;;
+	*) [ -z "$oid" ] && oid="$1"; shift ;;
+	esac
+done
+
+case "$cmd" in
+check)
+	[ -n "$oid" ] || usage
+	ready_valid
+	consistency
+	t=$(count_refs c4t "$oid"); u=$(count_refs c4u "$oid")
+	echo "outbound=$oid 引用: tcp=$t udp=$u"
+	if [ "$t" -gt 0 ] || [ "$u" -gt 0 ]; then
+		echo "结论: 仍被引用，**不得回收**（A20-1）"
+		exit 1
+	fi
+	echo "结论: 无引用，可回收（可信条件已满足）"
+	exit 0
+	;;
+reclaim)
+	[ -n "$oid" ] || usage
+	ready_valid
+	consistency
+	t=$(count_refs c4t "$oid"); u=$(count_refs c4u "$oid")
+	if [ "$t" -gt 0 ] || [ "$u" -gt 0 ]; then
+		echo "拒绝回收 outbound=$oid：仍有 tcp=$t udp=$u 条引用（A20-1）"
+		exit 1
+	fi
+	g=$(bump_gen)
+	echo "已回收 outbound=$oid，代际 → $g（记录于 $GENFILE）"
+	exit 0
+	;;
+consistency)
+	consistency
+	echo "CONSISTENT"
+	exit 0
+	;;
+gen)
+	echo "当前代际: $(get_gen)（$GENFILE）"
+	;;
+stale)
+	[ -n "$VALID" ] || { echo "需要 --valid 1,2,3（当前有效出口集合）" >&2; exit 2; }
+	_out=0
+	for _map in c4t c4u; do
+		_vals=$(nft list map inet "$TBL" "$_map" 2>/dev/null | grep -oE '0x[0-9a-f]+')
+		[ -z "$_vals" ] && continue
+		for _v in $_vals; do
+			_nv=$(( _v )); _o=$(( (_nv >> 16) & 255 ))
+			case ",$VALID," in
+			*",$_o,"*) ;;
+			*) echo "  [$_map] 记录引用 outbound=$_o（不在有效集合中）值=$_v"; _out=$((_out + 1)) ;;
+			esac
+		done
+	done
+	echo "疑似失效记录数: $_out（应计数告警，**不得自动重选**，由其超时）"
+	;;
+*) usage ;;
+esac

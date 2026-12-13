@@ -1,0 +1,775 @@
+#!/bin/sh
+# ngtool —— NextGate 命令行工具
+#
+# 定位：给"不想记 ubus 语法"的人用的薄封装，也是**当前唯一必达的交互面**。
+#
+# 为什么需要它：ubus 调用要写 JSON，长这样
+#   ubus call nextgate.policy add '{"kind":"dst_ip","match":"1.2.3.0/24","outbound":2}'
+# 引号转义、字段名拼写、参数类型（字符串 vs 数字）全靠记。
+# 一个字符打错就报 "Invalid argument"，不说是哪个字段。
+#
+# ngtool 把这些变成：
+#   ngtool policy add 1.2.3.0/24 wan2
+#
+# 设计原则：
+#   1. 只做封装，不藏能力 —— 任何 ubus 能做的都能通过 ngtool ubus 透传
+#   2. 参数错误时**说清正确用法**，而不是笼统报错
+#   3. 输出统一走 ng-output.sh 契约（见该文件头）：
+#        默认 human 展开；-j/--json 只输出一个 JSON 值；
+#        退出码 0/1/2/3/4 固定，脚本只依赖退出码不依赖文案
+#
+# 用法：
+#   ngtool [-j] status
+#   ngtool [-j] wan | datapath | doctor
+#   ngtool [-j] policy list|add|del
+#   ngtool [-j] term list|add|del
+#   ngtool [-j] dpi list|add|del|learn|stats
+#   ngtool [-j] behavior list|add|del
+#   ngtool [-j] stats | top | daily | host | prune
+#   ngtool selftest | integration | verify <x>
+#   ngtool ubus <obj> <method> [json]   透传
+
+set -u
+
+# 输出契约库。装到 /usr/lib/nextgate/，与 app-categories.txt 同目录。
+# 找不到就报错而不是退化 —— 退化会让两个 CLI 又各自漂移。
+NG_LIB=/usr/lib/nextgate/ng-output.sh
+[ -f "$NG_LIB" ] || NG_LIB="$(dirname "$0")/../lib/nextgate/ng-output.sh"
+[ -f "$NG_LIB" ] || { echo "ngtool: 缺少 ng-output.sh" >&2; exit 4; }
+. "$NG_LIB"
+
+usage() {
+	cat <<'EOF'
+ngtool —— NextGate 命令行工具
+
+用法：ngtool [-j] <命令> [参数]
+
+  status                    系统总览（WAN / 数据面 / 规则数）
+  wan                       多 WAN 与探测状态
+  datapath                  数据面状态（加载 / attach / 统计）
+  failover                  出口切换视图：当前出口 / 原因 / 切换次数 / 链路探测
+  doctor                    只读自检，给出下一步建议
+
+  lb status                 负载均衡：成员 / 权重 / 健康 / 命中计数
+  lb set 'wan1:1 wan2:3'    按带宽最简比设置权重（并自动启用）
+  lb enable | disable       启用 / 停用负载均衡
+  lb reseed [seed]          更换哈希种子（会重分布已有连接）
+
+  app add <分类> <出口>     按应用分类分流（分类见下）
+                            分类：web video game social ad shop
+                                  download work update music news
+                                  mail im vpn other
+
+  policy list               列出分流策略
+  policy add <CIDR> <出口>  添加（出口可写 0..6 或 wan1/wan2/ai/vpn）
+  policy del <id>           删除
+
+  term list                 列出终端分组
+  term add <IP|CIDR> <组> [备注]
+  term del <id>             删除
+  term enable <id> [off]    启用/停用某条终端（off=停用）
+
+  dpi list                  列出域名分类规则
+  dpi add <域名> <分类> [备注]
+  dpi del <idx>             删除
+  dpi learn                 查看已识别的域名
+  dpi stats                 识别统计
+
+  behavior list             列出行为策略
+  behavior add <组> <分类> <动作> [时段]
+  behavior del <id>         删除
+
+  stats                     行为记录：写入健康度
+  top [维度] [天数] [条数]  行为记录：TOP N
+                            维度 = class(默认) | src | group | dst
+  daily [天数]              行为记录：按天趋势
+  host <IP> [天数]          行为记录：单终端明细
+  prune                     行为记录：清理超期文件
+
+  selftest                  一键自检（**会清空现有配置，勿在生产设备跑**）
+  integration               集成测试（同上）
+
+  verify verdict            验证阻断真的丢包（对照实验）
+  verify sni [端口]         验证 TLS SNI 解析并驱动分类
+  verify failover [接口]    验证故障感知与恢复（默认 eth1）
+  verify perf [包数]        健全性检查（QEMU 内不给性能结论）
+
+  ubus <obj> <method> [json]   直接透传 ubus
+
+选项：
+  -j, --json    只输出一个 JSON 值（给脚本用）
+  -h, --help    显示本帮助
+
+退出码：
+  0 成功 ｜ 1 运行失败 ｜ 2 用法错误 ｜ 3 对象不存在 ｜ 4 依赖不可用
+
+出口编号：0=默认 1=WAN1 2=WAN2 3=WAN3 4=WAN4 5=AI 6=VPN
+动作：allow / block / ratelimit
+分类：0=未知 1=浏览 2=视频 3=游戏 4=社交 5=广告 6=购物 7=下载
+      8=办公 9=更新 10=音乐 11=新闻 12=邮件 13=IM 14=VPN 15=其他
+EOF
+}
+
+# 出口名 → 编号。让用户写 wan2 比写 2 更不容易错。
+outbound_num() {
+	case "$1" in
+	0|default|wan0) echo 0 ;;
+	1|wan1)         echo 1 ;;
+	2|wan2)         echo 2 ;;
+	3|wan3)         echo 3 ;;
+	4|wan4)         echo 4 ;;
+	5|ai)           echo 5 ;;
+	6|vpn)          echo 6 ;;
+	''|*[!0-9]*)    echo "" ;;
+	*)              echo "$1" ;;
+	esac
+}
+
+# 校验一个非负整数参数，失败按用法错误退出（2）
+need_uint() {
+	case "$1" in
+	''|*[!0-9]*) ng_err "$NG_EX_USAGE" "$2 必须是数字（收到 '$1'）" ;;
+	esac
+}
+
+cmd_status() {
+	ng_need_ubus nextgate.datapath
+	if ng_json_mode; then
+		# 汇总成一个对象，便于脚本一次取全。
+		printf '{"wan":%s,"datapath":%s,"diag":%s,"counts":{"policy":%s,"term":%s,"dpi":%s,"behavior":%s}}\n' \
+			"$(ng_raw nextgate.wan list)" \
+			"$(ng_raw nextgate.datapath status)" \
+			"$(ng_raw nextgate.diag status)" \
+			"$(ng_jval "$(ng_raw nextgate.policy list | ng_get total)")" \
+			"$(ng_jval "$(ng_raw nextgate.term list | ng_get total)")" \
+			"$(ng_jval "$(ng_raw nextgate.dpi list | ng_get total)")" \
+			"$(ng_jval "$(ng_raw nextgate.behavior list | ng_get total)")"
+		return 0
+	fi
+
+	DS=$(ng_raw nextgate.datapath status)
+	DG=$(ng_raw nextgate.diag status)
+	printf '=== 数据面 ===\n'
+	printf '  loaded:   %s\n' "$(printf '%s' "$DS" | ng_get loaded)"
+	printf '  attached: %s\n' "$(printf '%s' "$DS" | ng_get attached)"
+	printf '  ifname:   %s\n' "$(printf '%s' "$DS" | ng_get ifname)"
+	printf '  enabled:  %s\n' "$(printf '%s' "$DG" | ng_get enabled)"
+	printf '=== 规则数 ===\n'
+	printf '  分流策略: %s\n' "$(ng_raw nextgate.policy list | ng_get total)"
+	printf '  终端分组: %s\n' "$(ng_raw nextgate.term list | ng_get total)"
+	printf '  域名规则: %s\n' "$(ng_raw nextgate.dpi list | ng_get total)"
+	printf '  行为策略: %s\n' "$(ng_raw nextgate.behavior list | ng_get total)"
+}
+
+cmd_wan() {
+	ng_need_ubus nextgate.wan
+	ng_ubus nextgate.wan list
+}
+
+cmd_datapath() {
+	ng_need_ubus nextgate.datapath
+	ng_ubus nextgate.datapath status
+}
+
+# ---------------------------------------------------------------
+# failover —— 出口切换的可解释视图
+# ---------------------------------------------------------------
+# Phase 1 要求"失败原因、当前出口、回退原因和恢复时间可从 CLI 读取"。
+# 这些数据后端早就有（nextgate.diag status 的 failover 段 +
+# links 数组），但埋在深层 JSON 里，排障时没人愿意现场拼 jsonfilter。
+#
+# 所以这个子命令不是"新功能"，而是**把已有事实摆到台面上**：
+#   - 当前走哪个出口（active_outbound）
+#   - 是否处于回退状态（in_fallback）
+#   - 为什么切（reason，后端已经生成人可读文本）
+#   - 切了几次、多久前（switch_count / last_switch_ms）
+#   - 每条链路各自的探测状态与断言
+#
+# 关键取舍：**不在这里自己推导结论**。
+# 比如"是否健康"直接用后端的 state_name，而不是在 shell 里按
+# loss_pct 再算一遍 —— 两处判据迟早分叉，然后排障时看到两个答案。
+cmd_failover() {
+	ng_need_ubus nextgate.diag
+	_dg=$(ng_raw nextgate.diag status)
+
+	if ng_json_mode; then
+		# 直接把后端的 failover 段与 links 原样给出去，
+		# 不重新组装字段名 —— 避免与后端 schema 漂移。
+		#
+		# 后端输出是**缩进多行 JSON**，所以必须用括号配平的
+		# ng_jobj，而不是单行 sed（单行 sed 在多行输入下静默返回空，
+		# 于是上一版会输出 {"failover":,"links":[]} 这种残缺 JSON）。
+		_fbj=$(printf '%s' "$_dg" | ng_jobj failover)
+		_lnj=$(printf '%s' "$_dg" | ng_jobj links)
+		printf '{"failover":%s,"links":%s}\n' \
+			"${_fbj:-null}" "${_lnj:-[]}"
+		return 0
+	fi
+
+	# ---- human：分三块，先结论后细节 ----
+	# 先把整份 JSON 压成一行再取标量：后端是多行缩进输出，
+	# ng_get 只对"key 与值同行"有效，多行下会漏。
+	_dgc=$(printf '%s' "$_dg" | ng_compact)
+	_fb=$(printf '%s' "$_dg" | ng_jobj failover)
+	_lnj=$(printf '%s' "$_dg" | ng_jobj links)
+	_fbc=$(printf '%s' "$_fb" | ng_compact)
+
+	# 从 failover 段自己的紧凑 JSON 里取，避免与 probe 段的 enabled 混淆
+	_en=$(printf '%s' "$_fbc" | ng_get enabled)
+	_infb=$(printf '%s' "$_fbc" | ng_get in_fallback)
+	_act=$(printf '%s' "$_fbc" | ng_get active_outbound)
+	_cnt=$(printf '%s' "$_fbc" | ng_get switch_count)
+	_last=$(printf '%s' "$_fbc" | ng_get last_switch_ms)
+	_rsn=$(printf '%s' "$_fbc" | sed -n 's/.*"reason":"\([^"]*\)".*/\1/p')
+
+	# set -u 下任何一项取空都必须有兜底，否则命令直接炸掉，
+	# 排障现场看到 "parameter not set" 比没有输出更糟。
+	_en=${_en:-false}
+	_infb=${_infb:-false}
+	_act=${_act:-0}
+	_cnt=${_cnt:-0}
+	_last=${_last:-0}
+
+	out_name() {
+		case "$1" in
+		0) echo "默认（main 表）" ;;
+		1) echo "WAN1" ;;
+		2) echo "WAN2" ;;
+		3) echo "WAN3" ;;
+		4) echo "WAN4" ;;
+		5) echo "AI" ;;
+		6) echo "VPN" ;;
+		*) echo "outbound=$1" ;;
+		esac
+	}
+
+	printf '=== 当前出口 ===\n'
+	printf '  走:       %s\n' "$(out_name "${_act:-0}")"
+	if [ "${_infb}" = "true" ]; then
+		printf '  状态:     回退中（原首选出口不可用）\n'
+	else
+		printf '  状态:     正常（未回退）\n'
+	fi
+	if [ "$_en" = "true" ]; then
+		printf '  自动切换: 已启用\n'
+	else
+		printf '  自动切换: 未启用 —— 上游断了不会自动切\n'
+	fi
+
+	# 切换的连接语义必须显式说出来。
+	#
+	# 为什么要在这里打印（2026-11-05）：数据面回退是**逐包改道**，
+	# fwmark 不进入 conntrack 条目（实测全部连接 mark=0），所以出口
+	# 失效时已建立的 TCP 连接会被改写到新出口、源 IP 变化、对端
+	# RST。用户看到的是"网络一卡，正在下的东西断了"，很容易被当成
+	# bug 报上来 —— 而它是既知限制。
+	#
+	# 不告诉用户比行为本身更糟：同样的行为，说明了就是"设计取舍"，
+	# 不说明就是"莫名其妙的故障"。详见
+	# Docs/2026-11-05_故障切换与既有连接行为.md
+	#
+	# 注意 assertEnabled 取值来源：必须用 _fbc（已单独抽出的 failover
+	# 段），**不能**用整个 status 的 _dgc。实测 status 里
+	# "enabled" 出现 2 次（probe 段与 failover 段各一），ng_get 贪婪
+	# 匹配取第一处 —— 拿到的是 probe 的开关，不是切换开关。
+	# 症状是这段提示在本该出现时不出现，而且没有任何报错。
+	if [ "$_en" = "true" ]; then
+		printf '  连接语义: 切换会中断已建立的连接（逐包改道，会话不迁移）\n'
+	fi
+
+	printf '=== 切换历史 ===\n'
+	printf '  累计切换: %s 次\n' "${_cnt:-0}"
+	if [ "${_last:-0}" -gt 0 ] 2>/dev/null; then
+		printf '  最近切换: %s 前\n' "$(ms_ago "$_last")"
+	else
+		printf '  最近切换: 本次启动以来未发生过\n'
+	fi
+	# 恢复时间：只有真的切过才有意义，不能拿 0 当"零耗时"
+	if [ "${_last:-0}" -gt 0 ] 2>/dev/null && [ "${_cnt:-0}" -gt 0 ] 2>/dev/null; then
+		printf '  恢复耗时: 见下方链路 since_change_ms（探测周期决定下限）\n'
+	fi
+
+	printf '=== 切换原因 ===\n'
+	if [ -n "$_rsn" ]; then
+		printf '  %s\n' "$_rsn"
+		# 这句不能省。后端保留"最近一次"原因，ubus diag reset 只清链路
+		# 注入状态，**不清** g_fo.reason。如果不说明，排障时会看到
+		# "原因说 wan2 DEAD"而当前一切正常，误以为故障还在。
+		printf '  （最近一次记录；即使当前已恢复也会保留，diag reset 不清此项）\n'
+	else
+		printf '  （后端未给出原因）\n'
+	fi
+
+	printf '=== 链路探测 ===\n'
+	printf '  %-8s %-8s %-10s %-8s %-8s %s\n' \
+		"接口" "出口" "状态" "丢包%" "RTTms" "连续成功/失败"
+	# 逐条解析 links 数组。
+	#
+	# 踩坑记录（保留，免得后来者重走）：
+	#  1) 不能在 sed 的替换串里用 \n：busybox sed 把它当字面反斜杠+n，
+	#     整块 JSON 仍在一行，awk 只取到第一条链路（实测 2 条只出 1 条）。
+	#  2) 不用 ng_get 逐字段取：它用贪婪匹配，紧凑 JSON 上会命中行内
+	#     最后一处同名 key。
+	#  3) 不在 shell 里用 IFS=tab 交接 awk 结果：字段为空时 tab 会被
+	#     合并，导致整行错位。改由 awk 一次取完并格式化。
+	# 先压成一行再交给 awk：ng_jobj 返回的原文带缩进与换行，
+	# 直接喂给按行处理的 awk 会因为 gsub 插的换行与原有换行混在
+	# 一起而切错记录。
+	printf '%s\n' "$(printf '%s' "$_lnj" | ng_compact)" | awk '{
+		gsub(/\{"ifname"/, "\n{\"ifname\"")
+		n = split($0, rec, "\n")
+		for (i = 1; i <= n; i++) {
+			line = rec[i]
+			if (line == "") continue
+			ifname=""; ob=""; st=""; lp=""; rt=""; ok=""; bad=""
+			if (match(line, /"ifname":"[^"]*"/))
+				ifname = substr(line, RSTART + 10, RLENGTH - 11)
+			if (match(line, /"outbound":[0-9]+/))
+				ob = substr(line, RSTART + 11, RLENGTH - 11)
+			if (match(line, /"state_name":"[^"]*"/))
+				st = substr(line, RSTART + 14, RLENGTH - 15)
+			if (match(line, /"loss_pct":[0-9]+/))
+				lp = substr(line, RSTART + 11, RLENGTH - 11)
+			if (match(line, /"rtt_ms":[0-9]+/))
+				rt = substr(line, RSTART + 9, RLENGTH - 9)
+			if (match(line, /"consec_ok":[0-9]+/))
+				ok = substr(line, RSTART + 12, RLENGTH - 12)
+			if (match(line, /"consec_fail":[0-9]+/))
+				bad = substr(line, RSTART + 14, RLENGTH - 14)
+			if (ifname != "")
+				printf "  %-8s %-6s %-10s %-7s %-7s %s/%s\n", ifname, ob, st, lp, rt, ok, bad
+		}
+	}'
+
+	printf '\n说明：\n'
+	printf '  - 状态由后端探测状态机给出（ACTIVE/PROBING/DEGRADED/DOWN），\n'
+	printf '    本命令不重新推导，避免两处判据分叉。\n'
+	printf '  - 「最近切换」为 0 表示本次启动以来未切换，不代表切换耗时为 0。\n'
+	printf '  - 真实切换耗时需物理拔线实测（Phase 1 门禁），QEMU 注入只能验因果。\n'
+}
+
+# 把毫秒时间戳差值转成"Xm Ys"的人类可读形式。
+# 入参是后端给的 since_change_ms / last_switch_ms（毫秒）。
+ms_ago() {
+	_ms="$1"
+	_s=$((_ms / 1000))
+	if [ "$_s" -lt 60 ]; then
+		printf '%ds' "$_s"
+	elif [ "$_s" -lt 3600 ]; then
+		printf '%dm%ds' "$((_s / 60))" "$((_s % 60))"
+	else
+		printf '%dh%dm' "$((_s / 3600))" "$(((_s % 3600) / 60))"
+	fi
+}
+
+cmd_doctor() {
+	# 只读自检：不改任何配置。与 ng-selftest.sh 的本质区别在这里 ——
+	# selftest 会删光策略/DPI/终端，只能在一次性拓扑跑。
+	ng_need_cmd ubus
+
+	if ng_json_mode; then
+		_sidecar=false
+		pgrep -f nextgate-sidecar >/dev/null 2>&1 && _sidecar=true
+		_objs=$(ubus list 2>/dev/null | grep -c '^nextgate\.')
+		_ds=$(ng_raw nextgate.datapath status)
+		_dg=$(ng_raw nextgate.diag status)
+		_rules=$(ip rule 2>/dev/null | grep -c fwmark)
+		printf '{"sidecar":%s,"ubus_objects":%s,"datapath":%s,"diag":%s,"fwmark_rules":%s}\n' \
+			"$(ng_jval "$_sidecar")" "$(ng_jval "${_objs:-0}")" \
+			"$(ng_jval "$_ds")" "$(ng_jval "$_dg")" "$(ng_jval "${_rules:-0}")"
+		return 0
+	fi
+
+	printf '=== NextGate 只读自检 ===\n\n'
+
+	printf '[1/5] sidecar 进程\n'
+	if pgrep -f nextgate-sidecar >/dev/null 2>&1; then
+		printf '  OK 运行中 (pid %s)\n' "$(pgrep -f nextgate-sidecar | head -1)"
+	else
+		printf '  FAIL 未运行 -> /etc/init.d/nextgate start\n'
+	fi
+
+	printf '[2/5] ubus 对象\n'
+	_n=$(ubus list 2>/dev/null | grep -c '^nextgate\.')
+	printf '  %s 个（期望 >= 10）\n' "$_n"
+	[ "$_n" -ge 10 ] || printf '  FAIL 对象缺失 -> logread | grep nextgate\n'
+
+	printf '[3/5] 数据面\n'
+	_ds=$(ng_raw nextgate.datapath status)
+	printf '  loaded=%s attached=%s\n' \
+		"$(printf '%s' "$_ds" | ng_get loaded)" \
+		"$(printf '%s' "$_ds" | ng_get attached)"
+	[ "$(printf '%s' "$_ds" | ng_get attached)" = "true" ] || \
+		printf '  FAIL 未挂载 -> 检查 kmod-sched-bpf\n'
+
+	printf '[4/5] fwmark 路由规则\n'
+	_nr=$(ip rule 2>/dev/null | grep -c fwmark)
+	printf '  %s 条\n' "$_nr"
+	[ "$_nr" -gt 0 ] || printf '  FAIL 无规则 -> 打标不会影响选路（探测是否 ACTIVE？）\n'
+
+	printf '[5/5] 探测状态\n'
+	_dg=$(ng_raw nextgate.diag status)
+	printf '  %s\n' "$(printf '%s' "$_dg" | ng_get state_name)"
+
+	printf '\n本命令只读，未修改任何配置。\n'
+}
+
+cmd_policy_app() {
+	ng_need_ubus nextgate.policy
+	SUB="${1:-list}"
+	case "$SUB" in
+	list|"")
+		ng_ubus nextgate.policy list
+		;;
+	add)
+		# 注意参数下标：进到这里时 $1=add，所以分类是 $2、出口是 $3。
+		CAT="${2:-}"
+		OB_STR="${3:-}"
+		if [ -z "$CAT" ] || [ -z "$OB_STR" ]; then
+			ng_err "$NG_EX_USAGE" "用法：ngtool app add <分类> <出口> [优先级]
+可用分类：web video game social ad shop download work
+          update music news mail im vpn other"
+		fi
+		OB=$(outbound_num "$OB_STR")
+		[ -n "$OB" ] || ng_err "$NG_EX_USAGE" \
+			"出口 '$OB_STR' 无效。可用：0..6 或 wan1/wan2/ai/vpn"
+		PRIO="${4:-90}"
+		need_uint "$PRIO" 优先级
+		ng_ubus nextgate.policy add \
+			"{\"kind\":\"app\",\"match\":\"$CAT\",\"outbound\":$OB,\"priority\":$PRIO}"
+		;;
+	*) ng_err "$NG_EX_USAGE" "app 子命令：add <分类> <出口> [优先级]" ;;
+	esac
+}
+
+cmd_policy() {
+	ng_need_ubus nextgate.policy
+	case "${1:-list}" in
+	list|"")
+		ng_ubus nextgate.policy list
+		;;
+	add)
+		# 参数下标：进到 cmd_policy 时 $1 已经是子命令 add，
+		# 所以 CIDR 是 $2、出口是 $3、优先级是 $4。
+		# （早期这里误用 $1 当 CIDR，导致 match 被写成 "add" —— 已被
+		#   tests/test_cli_commands.sh 抓到。同类错位在 term/app 也犯过。）
+		[ $# -ge 3 ] || ng_err "$NG_EX_USAGE" "用法：ngtool policy add <CIDR> <出口> [优先级]"
+		CIDR="$2"
+		OB=$(outbound_num "$3")
+		[ -n "$OB" ] || ng_err "$NG_EX_USAGE" \
+			"出口 '$3' 无效。可用：0..6 或 wan1/wan2/ai/vpn"
+		PRIO="${4:-100}"
+		need_uint "$PRIO" 优先级
+		ng_ubus nextgate.policy add \
+			"{\"kind\":\"dst_ip\",\"match\":\"$CIDR\",\"outbound\":$OB,\"priority\":$PRIO}"
+		;;
+	del|delete)
+		[ $# -ge 2 ] || ng_err "$NG_EX_USAGE" "用法：ngtool policy del <id>"
+		need_uint "$2" id
+		ng_ubus nextgate.policy delete "{\"id\":$2}"
+		;;
+	*) ng_err "$NG_EX_USAGE" "policy 未知子命令 '$1'（list/add/del）" ;;
+	esac
+}
+
+cmd_term() {
+	ng_need_ubus nextgate.term
+	case "${1:-list}" in
+	list|"")
+		ng_ubus nextgate.term list
+		;;
+	add)
+		# 注意索引：调用 cmd_term 时 $1 已经是子命令 add，
+		# 因此 $2=地址 $3=组 $4=备注。
+		[ $# -ge 3 ] || ng_err "$NG_EX_USAGE" "用法：ngtool term add <IP|CIDR> <组> [备注]"
+		ADDR="$2"
+		GRP="$3"
+		need_uint "$GRP" 组
+		[ "$GRP" -le 15 ] || ng_err "$NG_EX_USAGE" "组最大 15（0=默认组）"
+		if [ $# -ge 4 ]; then
+			ng_ubus nextgate.term add \
+				"{\"addr\":\"$ADDR\",\"group\":$GRP,\"comment\":\"$4\"}"
+		else
+			ng_ubus nextgate.term add "{\"addr\":\"$ADDR\",\"group\":$GRP}"
+		fi
+		;;
+	enable)
+		# enable <id>      启用
+		# enable <id> off  停用
+		[ $# -ge 2 ] || ng_err "$NG_EX_USAGE" "用法：ngtool term enable <id> [off]"
+		need_uint "$2" id
+		case "${3:-on}" in
+		off|false|0) _dis=true ;;
+		on|true|1|"") _dis=false ;;
+		*) ng_err "$NG_EX_USAGE" "第三个参数只能是 on/off（收到 '$3'）" ;;
+		esac
+		ng_ubus nextgate.term enable "{\"id\":$2,\"disabled\":$_dis}"
+		;;
+	del|delete)
+		[ $# -ge 2 ] || ng_err "$NG_EX_USAGE" "用法：ngtool term del <id>"
+		need_uint "$2" id
+		ng_ubus nextgate.term delete "{\"id\":$2}"
+		;;
+	*) ng_err "$NG_EX_USAGE" "term 未知子命令 '$1'（list/add/enable/del）" ;;
+	esac
+}
+
+cmd_dpi() {
+	ng_need_ubus nextgate.dpi
+	case "${1:-list}" in
+	list|"")
+		ng_ubus nextgate.dpi list
+		;;
+	add)
+		[ $# -ge 3 ] || ng_err "$NG_EX_USAGE" "用法：ngtool dpi add <域名> <分类> [备注]"
+		PAT="$2"
+		CLS="$3"
+		need_uint "$CLS" 分类
+		[ "$CLS" -ge 1 ] || ng_err "$NG_EX_USAGE" "分类 1..31（0=未知，不能作规则目标）"
+		[ "$CLS" -le 31 ] || ng_err "$NG_EX_USAGE" "分类最大 31"
+		if [ $# -ge 4 ]; then
+			ng_ubus nextgate.dpi add \
+				"{\"pattern\":\"$PAT\",\"class\":$CLS,\"comment\":\"$4\"}"
+		else
+			ng_ubus nextgate.dpi add "{\"pattern\":\"$PAT\",\"class\":$CLS}"
+		fi
+		;;
+	del|delete)
+		[ $# -ge 2 ] || ng_err "$NG_EX_USAGE" "用法：ngtool dpi del <idx>"
+		need_uint "$2" idx
+		ng_ubus nextgate.dpi delete "{\"idx\":$2}"
+		;;
+	learn) ng_ubus nextgate.dpi learn ;;
+	stats) ng_ubus nextgate.dpi stats ;;
+	*) ng_err "$NG_EX_USAGE" "dpi 未知子命令 '$1'（list/add/del/learn/stats）" ;;
+	esac
+}
+
+cmd_behavior() {
+	ng_need_ubus nextgate.behavior
+	case "${1:-list}" in
+	list|"")
+		ng_ubus nextgate.behavior list
+		;;
+	add)
+		[ $# -ge 4 ] || ng_err "$NG_EX_USAGE" "用法：ngtool behavior add <组> <分类> <动作> [时段]"
+		GH="$2"
+		CH="$3"
+		ACT="$4"
+		case "$ACT" in
+		allow|block|ratelimit) ;;
+		*) ng_err "$NG_EX_USAGE" "动作必须是 allow / block / ratelimit（收到 '$ACT'）" ;;
+		esac
+		need_uint "$GH" 组
+		need_uint "$CH" 分类
+		if [ $# -ge 5 ]; then
+			ng_ubus nextgate.behavior add \
+				"{\"group\":$GH,\"class\":$CH,\"action\":\"$ACT\",\"schedule\":\"$5\"}"
+		else
+			ng_ubus nextgate.behavior add \
+				"{\"group\":$GH,\"class\":$CH,\"action\":\"$ACT\"}"
+		fi
+		;;
+	del|delete)
+		[ $# -ge 2 ] || ng_err "$NG_EX_USAGE" "用法：ngtool behavior del <id>"
+		need_uint "$2" id
+		ng_ubus nextgate.behavior delete "{\"id\":$2}"
+		;;
+	*) ng_err "$NG_EX_USAGE" "behavior 未知子命令 '$1'（list/add/del）" ;;
+	esac
+}
+
+cmd_stats() {
+	ng_need_ubus nextgate.bstats
+	ng_ubus nextgate.bstats stats
+}
+
+cmd_top() {
+	ng_need_ubus nextgate.bstats
+	_agg="${1:-class}"
+	_days="${2:-0}"
+	_lim="${3:-10}"
+	need_uint "$_days" 天数
+	need_uint "$_lim" 条数
+	case "$_agg" in
+	class|src|group|dst) ;;
+	*) ng_err "$NG_EX_USAGE" "维度只能是 class/src/group/dst（收到 '$_agg'）" ;;
+	esac
+	ng_ubus nextgate.bstats top \
+		"{\"agg\":\"$_agg\",\"days\":$_days,\"limit\":$_lim}"
+}
+
+cmd_daily() {
+	ng_need_ubus nextgate.bstats
+	_days="${1:-7}"
+	need_uint "$_days" 天数
+	ng_ubus nextgate.bstats daily "{\"days\":$_days}"
+}
+
+cmd_host() {
+	ng_need_ubus nextgate.bstats
+	[ -n "${1:-}" ] || ng_err "$NG_EX_USAGE" "用法：ngtool host <IP> [天数]"
+	_days="${2:-0}"
+	need_uint "$_days" 天数
+	ng_ubus nextgate.bstats host "{\"ip\":\"$1\",\"days\":$_days}"
+}
+
+cmd_prune() {
+	ng_need_ubus nextgate.bstats
+	ng_ubus nextgate.bstats prune
+}
+
+# ---- 负载均衡（P1.4）----
+#
+# 为什么 status 要显示"每个成员是否参与分配"：
+# 健康过滤会把不可用成员剔除出槽位表。用户配了 3 个成员
+# 却只有 2 个在分担时，不告诉他原因会被当成配置 bug。
+
+cmd_lb_status() {
+	ng_need_ubus nextgate.lb
+	ng_ubus nextgate.lb status
+}
+
+cmd_lb_set() {
+	ng_need_ubus nextgate.lb
+
+	# 兼容两种书写：
+	#   ngtool lb set 'wan1:1 wan2:3'     —— 单个引号参数（推荐）
+	#   ngtool lb set wan1:1 wan2:3       —— 被 shell 拆成多个参数
+	#
+	# 为什么要兼容第二种：用户不会记得加引号，而拆开后
+	# 原实现会报"未知参数：wan2:3"—— 看起来像工具坏了，实际是用法差异。
+	# 规则很简单：带冒号的就当成员，--mode 开头的当选项。
+	_members=""
+	_mode=""
+	while [ $# -gt 0 ]; do
+		case "$1" in
+		--mode)
+			_mode="${2:-}"
+			[ -n "$_mode" ] || ng_err "$NG_EX_USAGE" "--mode 需要参数"
+			shift 2
+			;;
+		*:*)
+			_members="$_members $1"
+			shift
+			;;
+		*)
+			ng_err "$NG_EX_USAGE" "未知参数：$1（成员格式为 wanN:W）"
+			;;
+		esac
+	done
+
+	# 去掉前导空格
+	_members="${_members# }"
+	[ -n "$_members" ] || \
+		ng_err "$NG_EX_USAGE" "用法：ngtool lb set 'wan1:1 wan2:3' [--mode src_dst_port]"
+
+	if [ -n "$_mode" ]; then
+		ng_ubus nextgate.lb set "{\"group\":1,\"members\":\"$_members\",\"mode\":\"$_mode\"}"
+	else
+		ng_ubus nextgate.lb set "{\"group\":1,\"members\":\"$_members\"}"
+	fi
+}
+
+cmd_lb_enable() {
+	ng_need_ubus nextgate.lb
+	ng_ubus nextgate.lb enable '{"enable":true,"group":1}'
+}
+
+cmd_lb_disable() {
+	ng_need_ubus nextgate.lb
+	ng_ubus nextgate.lb enable '{"enable":false}'
+}
+
+cmd_lb_reseed() {
+	ng_need_ubus nextgate.lb
+	if [ -n "${1:-}" ]; then
+		need_uint "$1" "seed"
+		ng_ubus nextgate.lb reseed "{\"seed\":$1}"
+	else
+		ng_ubus nextgate.lb reseed
+	fi
+}
+
+cmd_lb() {
+	_sub="${1:-status}"
+	[ $# -gt 0 ] && shift
+	case "$_sub" in
+	status)   cmd_lb_status ;;
+	set)      cmd_lb_set "$@" ;;
+	enable)   cmd_lb_enable ;;
+	disable)  cmd_lb_disable ;;
+	reseed)   cmd_lb_reseed "$@" ;;
+	*) ng_err "$NG_EX_USAGE" "用法：ngtool lb {status|set|enable|disable|reseed}" ;;
+	esac
+}
+
+# ---- 全局参数 ----
+# 选项可以出现在命令前或命令后（`ngtool -j status` 与 `ngtool status -j`
+# 都成立）。早期只认前缀形式，用户按习惯写在后面就被当成未知命令。
+while [ $# -gt 0 ]; do
+	case "$1" in
+	-j|--json) NG_JSON=1; shift ;;
+	-h|--help) usage; exit 0 ;;
+	*) break ;;
+	esac
+done
+
+CMD="${1:-}"
+[ -n "$CMD" ] || { usage >&2; exit "$NG_EX_USAGE"; }
+shift
+
+# 子命令后置的 -j 也要认
+_newargs=""
+for _a in "$@"; do
+	case "$_a" in
+	-j|--json) NG_JSON=1 ;;
+	*) _newargs="$_newargs $_a" ;;
+	esac
+done
+# shellcheck disable=SC2086
+set -- $_newargs
+
+case "$CMD" in
+status)      cmd_status ;;
+wan)         cmd_wan ;;
+datapath)    cmd_datapath ;;
+failover)    cmd_failover ;;
+doctor)      cmd_doctor ;;
+policy)      cmd_policy "$@" ;;
+app)         cmd_policy_app "$@" ;;
+term)        cmd_term "$@" ;;
+dpi)         cmd_dpi "$@" ;;
+behavior)    cmd_behavior "$@" ;;
+stats)       cmd_stats ;;
+top)         cmd_top "$@" ;;
+daily)       cmd_daily "$@" ;;
+host)        cmd_host "$@" ;;
+prune)       cmd_prune ;;
+lb)          cmd_lb "$@" ;;
+selftest)    ng-selftest.sh "$@" ;;
+integration) ng-integration.sh "$@" ;;
+verify)
+	# 三个"会改变系统状态"的验证脚本，统一入口。
+	# 与 selftest/integration 分开的原因见决策 39：
+	# 这些脚本会建 netns/veth、真的丢包，不应混进通用测试。
+	case "${1:-}" in
+	verdict)  ng-verdict-verify.sh ;;
+	sni)      shift; ng-sni-verify.sh "$@" ;;
+	failover) shift; ng-failover-verify.sh "$@" ;;
+	perf)     shift; ng-perf-probe.sh "$@" ;;
+	*) ng_err "$NG_EX_USAGE" "verify 子命令：verdict | sni | failover | perf" ;;
+	esac
+	;;
+ubus)
+	[ $# -ge 2 ] || ng_err "$NG_EX_USAGE" "用法：ngtool ubus <对象> <方法> [json]"
+	ng_need_cmd ubus
+	if [ $# -ge 3 ]; then
+		ng_ubus "$1" "$2" "$3"
+	else
+		ng_ubus "$1" "$2"
+	fi
+	;;
+help|-h|--help) usage ;;
+*) ng_err "$NG_EX_USAGE" "未知命令 '$CMD'（ngtool help 查看用法）" ;;
+esac

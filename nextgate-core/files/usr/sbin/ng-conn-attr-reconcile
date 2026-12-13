@@ -1,0 +1,261 @@
+#!/bin/sh
+# ng-conn-attr-reconcile —— C3 周期对账：刷新存活归属、清理死亡归属（无新 Map/ABI）
+#
+# 安全：输入不完整/解析失败/表异常/存活 tuple 缺归属 → exit 2，零删除；
+#      只刷新已有归属，不重建历史缺失 outbound；删除需两轮确认+grace+删除前复核。
+set -u
+TBL="${TBL:-ngtconn}"
+VALIDATE="${VALIDATE:-/usr/sbin/ng-conn-attr}"
+CTFILE="${CTFILE:-/proc/net/nf_conntrack}"
+LANFILE="${LANFILE:-/var/run/conn-attr.lan}"
+STATE="${STATE:-/var/run/conn-attr.reconcile}"
+GRACE="${RECONCILE_GRACE:-30}"
+NOW="${NOW:-$(date +%s)}"
+TMPD=""
+
+die_untrusted() {
+	echo "UNTRUSTED: $*" >&2
+	[ -n "$TMPD" ] && rm -rf "$TMPD"
+	exit 2
+}
+cleanup() { [ -n "$TMPD" ] && rm -rf "$TMPD"; }
+trap cleanup EXIT INT TERM
+
+cfg() { uci -q get "nextgate.connattr.$1" 2>/dev/null; }
+
+# ---------------- IP / 网段 ----------------
+ip_to_int() { _o=$IFS; IFS=.; set -- $1; IFS=$_o; echo $(( ($1<<24)|($2<<16)|($3<<8)|$4 )); }
+ip_in_net() {
+	_len=${2#*/}; _net=${2%/*}
+	_ipn=$(ip_to_int "$1") || return 1; _nn=$(ip_to_int "$_net") || return 1
+	[ "$_len" -eq 0 ] && _mask=0 || _mask=$(( (4294967295 << (32-_len)) & 4294967295 ))
+	[ $(( _ipn & _mask )) -eq $(( _nn & _mask )) ]
+}
+managed_nets() {
+	_lan=$(cat "$LANFILE" 2>/dev/null || echo br-lan)
+	for _if in $(printf '%s' "$_lan" | tr ',' ' '); do
+		ip -4 route show dev "$_if" 2>/dev/null \
+			| awk '$1 ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+\/[0-9]+$/ { print $1 }'
+	done | sort -u
+}
+ip_in_managed() {
+	[ -n "$2" ] || return 1
+	for _n in $2; do ip_in_net "$1" "$_n" && return 0; done
+	return 1
+}
+
+validate_table() {
+	_lan=$(cat "$LANFILE" 2>/dev/null || echo br-lan)
+	_grace="${CFG_GRACE:-$(cfg grace)}"; _grace="${_grace:-30s}"
+	_size="${CFG_SIZE:-$(cfg size)}"; _size="${_size:-65536}"
+	_tmo="${CFG_TIMEOUT:-$(cfg timeout)}"; _tmo="${_tmo:-2h}"
+	"$VALIDATE" validate --lan "$_lan" --grace "$_grace" --size "$_size" --timeout "$_tmo" \
+		>/dev/null 2>&1 || die_untrusted "表结构/配置校验失败"
+}
+
+# 输出 conntrack original/reply key 对：k1<TAB>k2
+parse_ct() { # $1=conntrack file；严格校验，任何不可解释记录→非0
+	awk '
+function valid_ip(x,   a,n,i) {
+	n=split(x,a,".")
+	if (n != 4) return 0
+	for (i=1;i<=4;i++) {
+		if (a[i] !~ /^[0-9]+$/) return 0
+		if ((a[i]+0) > 255) return 0
+	}
+	return 1
+}
+function valid_port(x) {
+	return (x ~ /^[0-9]+$/ && (x+0) <= 65535)
+}
+function known_proto(p) {
+	return (p ~ /^(icmp|icmp6|sctp|dccp|gre|esp|ah|udplite|raw)$/)
+}
+BEGIN { bad=0 }
+/^[ \t]*$/ { next }
+{
+	line=$0
+	sub(/\r$/, "", line)
+	if (line ~ /^ipv6[ \t]/) next
+	if (line !~ /^ipv4[ \t]/) { bad=1; next }
+
+	ns=nd=nsp=ndp=0
+	for (i=1;i<=NF;i++) {
+		if ($i ~ /^src=/) s[++ns]=substr($i,5)
+		else if ($i ~ /^dst=/) d[++nd]=substr($i,5)
+		else if ($i ~ /^sport=/) sp[++nsp]=substr($i,7)
+		else if ($i ~ /^dport=/) dp[++ndp]=substr($i,7)
+	}
+	if ($3 != "tcp" && $3 != "udp") {
+		if (known_proto($3)) next
+		bad=1; next
+	}
+	if ($2 != "2" || ns != 2 || nd != 2 || nsp != 2 || ndp != 2) { bad=1; next }
+	if (!valid_ip(s[1]) || !valid_ip(d[1]) || !valid_ip(s[2]) || !valid_ip(d[2]) ||
+	    !valid_port(sp[1]) || !valid_port(dp[1]) || !valid_port(sp[2]) || !valid_port(dp[2])) {
+		bad=1; next
+	}
+	k1=s[1] " . " sp[1] " . " d[1] " . " dp[1]
+	k2=d[2] " . " dp[2] " . " s[2] " . " sp[2]
+	print k1 "\t" k2
+}
+END { exit (bad ? 1 : 0) }
+' "$1"
+}
+
+build_map_records() { # $1=dir
+	for _m in c4t c4u; do
+		nft list map inet "$TBL" "$_m" 2>/dev/null \
+			| awk -v m="$_m" '/expires/ {
+				orig=$0
+				mark=orig
+				sub(/^.* : /, "", mark)
+				gsub(/[ \t,}]/, "", mark)
+				line=orig
+				sub(/^.*elements = \{ */, "", line)
+				sub(/ expires.*/, "", line)
+				sub(/,$/, "", line)
+				gsub(/^[ \t]+/, "", line)
+				print m "\t" line "\t" mark
+			}' | sort -u > "$1/$_m.records" || die_untrusted "归属表不可读（$_m）"
+	done
+}
+
+map_mark() { # $1=map $2=key ; 输出 mark 或空
+	awk -F'\t' -v m="$1" -v k="$2" '$1==m && $2==k {print $3; exit}' "$TMPD/records"
+}
+
+# ---------------- 主流程 ----------------
+TMPD=$(mktemp -d /tmp/ng-reconcile.XXXXXX) || die_untrusted "临时目录失败"
+validate_table
+_nets=$(managed_nets)
+[ -n "$_nets" ] || die_untrusted "受管网段为空"
+[ -r "$CTFILE" ] || die_untrusted "conntrack 不可读"
+parse_ct "$CTFILE" > "$TMPD/ct.tsv" || die_untrusted "conntrack 记录不完整/非法"
+build_map_records "$TMPD"
+cat "$TMPD"/c4t.records "$TMPD"/c4u.records > "$TMPD/records" 2>/dev/null || true
+
+: > "$TMPD/live.keys"
+: > "$TMPD/refresh.nft"
+_missing=0
+while IFS="	" read -r _k1 _k2; do
+	[ -n "$_k1" ] || continue
+	_src=${_k1%% . *}
+	ip_in_managed "$_src" "$_nets" || continue
+	# key2 的源是原连接的对端；此处以 original 源判定受管即可
+	_m1=$(map_mark c4t "$_k1"); [ -z "$_m1" ] && _m1=$(map_mark c4u "$_k1")
+	_m2=""
+	if [ -n "$_k2" ]; then
+		_m2=$(map_mark c4t "$_k2"); [ -z "$_m2" ] && _m2=$(map_mark c4u "$_k2")
+	fi
+	if [ -z "$_m1" ] && [ -z "$_m2" ]; then
+		_missing=1
+		printf '%s\n' "$_k1" >> "$TMPD/live.keys"
+		[ -n "$_k2" ] && printf '%s\n' "$_k2" >> "$TMPD/live.keys"
+		continue
+	fi
+	if [ -n "$_m1" ] && [ -n "$_m2" ] && [ "$_m1" != "$_m2" ]; then
+		die_untrusted "同一 tuple 两 key mark 不一致"
+	fi
+	_mark="${_m1:-$_m2}"
+	_map1=c4t; _map2=c4t
+	if [ -n "$_m1" ]; then
+		if grep -Fqx "$_k1" "$TMPD/c4u.records"; then :; fi
+		_map1=$(awk -F'\t' -v k="$_k1" '$2==k {print $1; exit}' "$TMPD/records")
+	else
+		_map1=$(awk -F'\t' -v k="$_k1" '$2==k {print $1; exit}' "$TMPD/records")
+	fi
+	if [ -n "$_k2" ]; then
+		_map2=$(awk -F'\t' -v k="$_k2" '$2==k {print $1; exit}' "$TMPD/records")
+	fi
+	# 对已存在的 key：atomic batch delete+add 刷新 timeout（保留 mark）
+	for _pair in "$_map1|$_k1|$_m1" "$_map2|$_k2|$_m2"; do
+		_pm=${_pair%%|*}; _rest=${_pair#*|}; _pk=${_rest%%|*}; _pv=${_rest#*|}
+		[ -n "$_pk" ] || continue
+		if [ -n "$_pv" ]; then
+			printf 'delete element inet %s %s { %s }\n' "$TBL" "$_pm" "$_pk" >> "$TMPD/refresh.nft"
+			printf 'add element inet %s %s { %s : %s }\n' "$TBL" "$_pm" "$_pk" "$_pv" >> "$TMPD/refresh.nft"
+		elif [ -n "$_mark" ]; then
+			# 同一 conntrack 的另一 key 缺失：用同源 mark 补写（不重建 outbound）
+			[ "$_pk" = "$_k2" ] && _pm=$(awk -F'\t' -v k="$_k2" '$2==k {print $1; exit}' "$TMPD/records")
+			[ -z "$_pm" ] && _pm=c4t
+			# 依据协议选择 map：original key 用 c4t/c4u；此处保守仅补 c4t 的 TCP 对端
+			_pm=$(awk -F'\t' -v k="$_k1" '$2==k {print $1; exit}' "$TMPD/records")
+			[ -z "$_pm" ] && _pm=c4t
+			printf 'add element inet %s %s { %s : %s }\n' "$TBL" "$_pm" "$_pk" "$_mark" >> "$TMPD/refresh.nft"
+		fi
+	done
+	printf '%s\n' "$_k1" >> "$TMPD/live.keys"
+	[ -n "$_k2" ] && printf '%s\n' "$_k2" >> "$TMPD/live.keys"
+done < "$TMPD/ct.tsv"
+
+if [ -s "$TMPD/refresh.nft" ]; then
+	# 刷新只允许由同一 conntrack 记录推导的 key，保留 mark
+	ACTIVE=1 nft -f "$TMPD/refresh.nft" >/dev/null 2>&1 || die_untrusted "刷新归属失败"
+fi
+
+if [ "$_missing" = "1" ]; then
+	# 历史缺失 outbound：不重建、不清理，ready 由 worker 清除
+	echo "MISSING_OWNERSHIP" >&2
+	exit 2
+fi
+
+# ---------------- 清理：两轮确认 + grace + 删除前复核 ----------------
+sort -u "$TMPD/live.keys" > "$TMPD/live.sorted"
+: > "$TMPD/cand"
+for _m in c4t c4u; do
+	awk -F'\t' -v m="$_m" -v lf="$TMPD/live.sorted" \
+		'FILENAME==lf {live[$0]=1; next} $1==m && !($2 in live) {print $1 "\t" $2 "\t" $3}' \
+		"$TMPD/live.sorted" "$TMPD/$_m.records" >> "$TMPD/cand"
+done
+
+# 候选状态：map<TAB>key<TAB>mark<TAB>first_seen
+: > "$TMPD/keepstate"
+: > "$TMPD/delcand"
+while IFS="	" read -r _m _k _mk; do
+	[ -n "$_k" ] || continue
+	_old=$(awk -F'\t' -v m="$_m" -v k="$_k" -v mk="$_mk" \
+		'$1==m && $2==k && $3==mk { print; exit }' "$STATE" 2>/dev/null)
+	if [ -n "$_old" ]; then
+		_first=$(printf '%s' "$_old" | awk -F'\t' '{print $4}')
+		[ -n "$_first" ] || _first=$NOW
+		if [ $((NOW - _first)) -ge "$GRACE" ]; then
+			printf '%s\t%s\t%s\t%s\n' "$_m" "$_k" "$_mk" "$_first" >> "$TMPD/delcand"
+		else
+			printf '%s\t%s\t%s\t%s\n' "$_m" "$_k" "$_mk" "$_first" >> "$TMPD/keepstate"
+		fi
+	else
+		printf '%s\t%s\t%s\t%s\n' "$_m" "$_k" "$_mk" "$NOW" >> "$TMPD/keepstate"
+	fi
+done < "$TMPD/cand"
+
+if [ -s "$TMPD/delcand" ]; then
+	# 删除前复核：候选 key 不得出现在新 CT 快照；Map 记录 key/mark 必须与候选一致
+	parse_ct "$CTFILE" > "$TMPD/ct2.tsv" || die_untrusted "删除前 conntrack 复核失败"
+	{ while IFS="	" read -r _k1 _k2; do printf '%s\n%s\n' "$_k1" "$_k2"; done < "$TMPD/ct2.tsv"; } \
+		| grep -v '^$' | sort -u > "$TMPD/live2.keys"
+	build_map_records "$TMPD" || die_untrusted "删除前 Map 复核失败"
+
+	: > "$TMPD/delete.nft"
+	while IFS="	" read -r _m _k _mk _first; do
+		[ -n "$_k" ] || continue
+		if grep -Fqx "$_k" "$TMPD/live2.keys"; then
+			continue
+		fi
+		if ! awk -F'\t' -v m="$_m" -v k="$_k" -v mk="$_mk" \
+			'$1==m && $2==k && $3==mk { found=1 } END { exit !found }' "$TMPD/records"; then
+			continue
+		fi
+		printf 'delete element inet %s %s { %s }\n' "$TBL" "$_m" "$_k" >> "$TMPD/delete.nft"
+	done < "$TMPD/delcand"
+	if [ -s "$TMPD/delete.nft" ]; then
+		nft -f "$TMPD/delete.nft" >/dev/null 2>&1 || die_untrusted "删除归属失败"
+	fi
+fi
+
+# 状态只保留未删除的候选；本轮无候选则清空；输入/复核失败不会走到这里
+mv -f "$TMPD/keepstate" "$STATE" 2>/dev/null || true
+
+rm -rf "$TMPD"; TMPD=""
+echo "RECONCILED"
+exit 0

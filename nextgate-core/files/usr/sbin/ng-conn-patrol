@@ -1,0 +1,118 @@
+#!/bin/sh
+# ng-conn-patrol —— 灰度日常巡检（一条命令，2026-11-22）
+#
+# ===============================================================
+# 用途
+# ===============================================================
+# 灰度期只需要一条命令：
+#   · WAN 侧状态（出口健康 / 故障切换 / draining）
+#   · 连接归属状态（心跳 / 容量 / pending / protect / 降级时长）
+#   · 实际连通性（DNS + HTTP）
+# 输出：一行摘要 + 一条 JSON 追加到日志；异常返回非 0（可挂 cron 告警）。
+#
+# ===============================================================
+# 为什么把三件事放一起
+# ===============================================================
+# 分开跑容易出现"状态都正常但业务不通"或反之。巡检必须三者同时采样，
+# 时间戳一致，事后才能对上"那一刻"的状态。
+#
+# ===============================================================
+# 用法
+# ===============================================================
+#   ng-conn-patrol                          # 人类可读一行 + JSON 落日志
+#   ng-conn-patrol --json                   # 只输出一行 JSON（供采集）
+#   ng-conn-patrol --url https://x/ --dns 223.5.5.5
+#   ng-conn-patrol --soft                   # 连通性失败不算失败（仅告警）
+#   ng-conn-patrol --log /var/log/x.jsonl   # 自定义 JSONL 路径
+#
+# cron 示例（每 10 分钟）：
+#   */10 * * * * /usr/sbin/ng-conn-patrol >>/var/log/ng-conn-patrol.out 2>&1
+# ===============================================================
+set -u
+URL="${NG_PATROL_URL:-https://www.baidu.com/}"
+DNS="${NG_PATROL_DNS:-223.5.5.5}"
+LOG="${NG_PATROL_LOG:-/var/log/ng-conn-patrol.jsonl}"
+SOFT=0
+OUT=human
+
+while [ $# -gt 0 ]; do
+	case "$1" in
+	--json) OUT=json; shift ;;
+	--url) URL="$2"; shift 2 ;;
+	--dns) DNS="$2"; shift 2 ;;
+	--log) LOG="$2"; shift 2 ;;
+	--soft) SOFT=1; shift ;;
+	-h|--help) sed -n '2,36p' "$0"; exit 0 ;;
+	*) echo "未知参数: $1" >&2; exit 2 ;;
+	esac
+done
+
+now() { date +%s; }
+TS=$(now)
+ISO=$(date '+%F %T')
+
+wan_ok=0; conn_ok=0; net_ok=0
+wan_txt=""; conn_txt=""
+
+# --- WAN 侧 ---
+if command -v ng-wan-status >/dev/null 2>&1; then
+	WAN_JSON=$(ng-wan-status --json 2>/dev/null || echo '{}')
+	if ng-wan-status --check >/dev/null 2>&1; then wan_ok=1; fi
+	wan_txt=$(ng-wan-status 2>/dev/null | awk '/出口:/{f=1;next} f&&NF{print; c++} c>=2{exit}' | tr '\n' ';')
+else
+	WAN_JSON='{}'
+	wan_txt="ng-wan-status 未安装"
+fi
+
+# --- 连接归属 ---
+if command -v ng-conn-status >/dev/null 2>&1; then
+	CONN_JSON=$(ng-conn-status --json 2>/dev/null || echo '{}')
+	if ng-conn-status --check >/dev/null 2>&1; then conn_ok=1; fi
+	conn_txt=$(ng-conn-status 2>/dev/null | awk '/worker:/{w=$0} /watchdog:/{d=$0} /归属记录:/{a=$0} END{print w" | "d" | "a}')
+else
+	CONN_JSON='{}'
+	conn_txt="ng-conn-status 未安装"
+fi
+
+# --- 实际连通性（DNS + HTTP）---
+dns_ok=0
+if nslookup www.baidu.com "$DNS" >/dev/null 2>&1; then dns_ok=1; fi
+# 用 /proc/uptime 取亚秒精度（busybox date 没有 %N，秒级会把快请求算成 0ms）
+up() { awk '{print $1}' /proc/uptime; }
+t0=$(up)
+if wget -q -T 5 -O /dev/null "$URL" >/dev/null 2>&1; then
+	net_ok=1
+fi
+t1=$(up)
+ms=$(awk -v a="$t0" -v b="$t1" 'BEGIN{printf "%.0f", (b-a)*1000}')
+[ "$dns_ok" = "1" ] && [ "$net_ok" = "1" ] || net_ok=0
+
+# --- 汇总 ---
+verdict="OK"
+if [ "$wan_ok" = "0" ] || [ "$conn_ok" = "0" ]; then
+	verdict="FAIL"
+elif [ "$net_ok" = "0" ]; then
+	[ "$SOFT" = "1" ] && verdict="WARN" || verdict="FAIL"
+fi
+
+LINE=$(printf '{"ts":%s,"time":"%s","verdict":"%s","wan_ok":%s,"conn_ok":%s,"net_ok":%s,"http_ms":%s,"wan":%s,"conn":%s}' \
+	"$TS" "$ISO" "$verdict" "$wan_ok" "$conn_ok" "$net_ok" "$ms" "$WAN_JSON" "$CONN_JSON")
+
+# 落日志（失败不阻塞输出）
+mkdir -p "$(dirname "$LOG")" 2>/dev/null
+printf '%s\n' "$LINE" >> "$LOG" 2>/dev/null || true
+
+if [ "$OUT" = "json" ]; then
+	printf '%s\n' "$LINE"
+else
+	printf '[%s] %s | WAN=%s CONN=%s NET=%s(%sms)\n' "$ISO" "$verdict" \
+		"$([ "$wan_ok" = 1 ] && echo ok || echo FAIL)" \
+		"$([ "$conn_ok" = 1 ] && echo ok || echo FAIL)" \
+		"$([ "$net_ok" = 1 ] && echo ok || echo FAIL)" "$ms"
+	[ -n "$wan_txt" ] && printf '   WAN: %s\n' "$wan_txt"
+	[ -n "$conn_txt" ] && printf '   CONN: %s\n' "$conn_txt"
+	[ "$verdict" = "FAIL" ] && printf '   详见: %s\n' "$LOG"
+fi
+
+[ "$verdict" = "FAIL" ] && exit 1
+exit 0

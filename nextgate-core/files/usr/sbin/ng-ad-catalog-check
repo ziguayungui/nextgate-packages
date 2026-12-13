@@ -1,0 +1,59 @@
+#!/bin/sh
+# ng-ad-catalog-check —— 广告库自动检查更新（2026-12-01）
+#
+# 设计：设备只认一个 **manifest**（纯文本），里面给出
+#   sha256=<新库哈希>
+#   url=<新库下载地址>
+# 本地已有版本时比对 sha256：相同则什么都不做（省流量），
+# 不同才调用 ubus 升级（下载→校验→原子替换→重建 sinkhole）。
+#
+# 为什么用 manifest 而不是直接拉库：避免每次都下载整库；
+# 也让"是否需要更新"的判断在设备侧一次 HTTP GET 完成。
+#
+# UCI：nextgate.adblock.catalog_url（manifest 地址）；空 = 不做自动检查。
+set -u
+
+UCI_PKG=nextgate
+UCI_SEC=adblock
+MANIFEST=$(uci -q get "$UCI_PKG.$UCI_SEC.catalog_url" 2>/dev/null)
+VER_FILE=/usr/share/nextgate/ad-version.txt
+TMP=/tmp/ng-ad-manifest.txt
+OUT=/tmp/ng-ad-update.json
+
+log() { logger -t ng-ad-catalog "$*"; }
+
+[ -n "${MANIFEST:-}" ] || { log "未配置 catalog_url，跳过自动检查"; exit 0; }
+
+if ! wget -q -T 20 -O "$TMP" "$MANIFEST" 2>/dev/null; then
+	log "拉取 manifest 失败：$MANIFEST"
+	exit 1
+fi
+
+SHA=$(sed -n 's/^sha256=//p' "$TMP" | head -1 | tr -d '\r')
+URL=$(sed -n 's/^url=//p' "$TMP" | head -1 | tr -d '\r')
+
+[ -n "$SHA" ] || { log "manifest 缺少 sha256"; exit 1; }
+[ -n "$URL" ] || { log "manifest 缺少 url"; exit 1; }
+
+LOCAL=""
+[ -f "$VER_FILE" ] && LOCAL=$(sed -n 's/^sha256=//p' "$VER_FILE" | head -1 | tr -d '\r')
+
+if [ "$LOCAL" = "$SHA" ]; then
+	log "广告库已是最新（${SHA}），无需更新"
+	exit 0
+fi
+
+log "发现新库（本地=${LOCAL:-内置} 远端=$SHA），开始升级"
+if ! ubus call nextgate.ident ad_catalog_update "{\"url\":\"$URL\",\"sha256\":\"$SHA\"}" > "$OUT" 2>/dev/null; then
+	log "调用升级接口失败"
+	exit 1
+fi
+
+if grep -q '"status": "ok"' "$OUT" 2>/dev/null; then
+	LINES=$(sed -n 's/.*"lines": \([0-9]*\).*/\1/p' "$OUT" | head -1)
+	log "广告库升级成功（${LINES:-?} 条，sha256=$SHA）"
+	exit 0
+fi
+
+log "升级失败（保留旧库）：$(cat "$OUT" 2>/dev/null | tr -d '\n' | cut -c1-160)"
+exit 1

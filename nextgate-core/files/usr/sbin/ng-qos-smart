@@ -1,0 +1,145 @@
+#!/bin/sh
+# ng-qos-smart —— 一键智能流控（2026-12-04）
+# ===============================================================
+# 目标：一次调用就把线路速率、限速档位、热门应用的优先级/限速配置好。
+#
+# 为什么不做"自动测速"：
+#   测速需要可靠的测速服务端与空闲线路，路由器上做容易把用户当前
+#   使用中的网络打满、且结果不稳（受对端/QoS 影响）。所以这里改为
+#   **按已配置的线路速率**生成策略（线路速率在 QoS 页填，或从
+#   /etc/config/nextgate 的 qos.down_kbps 读），语义可预期。
+#
+# 策略（按"保证够用、限制大户"原则）：
+#   档位：
+#     tier1  大流量/下载   上行 20%  下行 60%
+#     tier2  视频          上行 10%  下行 40%
+#     tier3  网页/普通      保证 5%
+#     tier4  游戏/语音      保证 10%（优先级最高）
+#   应用规则（示例集，可被用户在界面改）：
+#     游戏（王者荣耀/和平精英/原神/英雄联盟）→ 优先级 0，tier4
+#     视频（哔哩哔哩/抖音/爱奇艺/腾讯视频/优酷）→ 优先级 5，tier2
+#     下载（迅雷/BitTorrent/qBittorrent）→ 优先级 7，tier1
+#
+# 用法：
+#   ng-qos-smart            # 应用推荐策略（覆盖已有规则）
+#   ng-qos-smart --dry-run  # 只打印将要下发的内容
+#   ng-qos-smart --clear    # 清掉本脚本生成的规则（不删用户手工规则）
+# ===============================================================
+set -u
+
+QOSAPP_MARK="smart"   # 在规则里打标记，便于 --clear 只清自己生成的
+
+dry=0
+clear=0
+for a in "$@"; do
+    case "$a" in
+        --dry-run) dry=1 ;;
+        --clear)   clear=1 ;;
+    esac
+done
+
+run() {
+    if [ "$dry" = 1 ]; then echo "[dry] $*"; else "$@"; fi
+}
+
+down=$(uci -q get nextgate.qos.down_kbps || echo 20000)
+up=$(uci -q get nextgate.qos.up_kbps || echo 2000)
+case "$down" in ''|*[!0-9]*) down=20000 ;; esac
+case "$up" in ''|*[!0-9]*) up=2000 ;; esac
+
+pct() { echo $(( $1 * $2 / 100 )); }
+
+t1d=$(pct "$down" 60); t1u=$(pct "$up" 20)
+t2d=$(pct "$down" 40); t2u=$(pct "$up" 10)
+t3d=$(pct "$down" 30); t3u=$(pct "$up" 10)
+t4d=$(pct "$down" 10); t4u=$(pct "$up" 10)
+
+echo "线路：下行 ${down}kbit / 上行 ${up}kbit"
+echo "档位：t1=${t1d}/${t1u}  t2=${t2d}/${t2u}  t3=${t3d}/${t3u}  t4=${t4d}/${t4u}"
+
+# 删除本脚本生成的规则。
+# ★ 必须**从高到低**删：uci 删除后后面的索引会前移，从低到高会漏删
+#   （实测第一次实现就漏了 12 条）。
+clear_smart() {
+    i=127
+    while [ $i -ge 0 ]; do
+        sid="nextgate.@app_control[$i]"
+        if [ "$(uci -q get "$sid.smart")" = "$QOSAPP_MARK" ]; then
+            run uci -q delete "$sid"
+        fi
+        i=$((i - 1))
+    done
+}
+
+if [ "$clear" = 1 ]; then
+    clear_smart
+    run uci commit nextgate
+    echo "已清除智能策略生成的规则"
+    exit 0
+fi
+
+# 1) 线路与开关
+run uci set nextgate.qos.enabled=1
+run uci set nextgate.qos.down_kbps="$down"
+run uci set nextgate.qos.up_kbps="$up"
+[ -n "$(uci -q get nextgate.qos.shape_wan)" ] || run uci set nextgate.qos.shape_wan=0
+
+# 2) 档位
+# ★ review 修正：默认**不覆盖**用户已手工配置的档位（只填空的）。
+#   原来无条件覆盖 tier1..4，用户调好的数值会被"一键"冲掉。
+force=0
+for a in "$@"; do [ "$a" = "--force" ] && force=1; done
+
+set_tier() { # $1=tier号 $2=下行 $3=上行
+    if [ "$force" = 1 ] || [ -z "$(uci -q get "nextgate.qos.tier$1_down")" ]; then
+        run uci set "nextgate.qos.tier$1_down=$2"
+    fi
+    if [ "$force" = 1 ] || [ -z "$(uci -q get "nextgate.qos.tier$1_up")" ]; then
+        run uci set "nextgate.qos.tier$1_up=$3"
+    fi
+}
+set_tier 1 "$t1d" "$t1u"
+set_tier 2 "$t2d" "$t2u"
+set_tier 3 "$t3d" "$t3u"
+set_tier 4 "$t4d" "$t4u"
+
+# 3) 应用规则（先清掉本脚本上次生成的，避免重复叠加）
+clear_smart
+
+# 应用名 → 是否在注册表里（避免"规则建了但永远不命中"）
+app_known() {
+    grep -q "^[0-9]*	$1	" /usr/data/nextgate/app_registry.tsv 2>/dev/null && return 0
+    grep -q "$1" /usr/data/nextgate/app_registry.tsv 2>/dev/null && return 0
+    return 1
+}
+
+add_rule() { # $1=app名 $2=优先级 $3=下行档位 $4=上行档位
+    if ! app_known "$1"; then
+        echo "  ! $1  不在应用注册表，跳过（否则规则永远不命中）"
+        return 0
+    fi
+    run uci add nextgate app_control >/dev/null
+    run uci set "nextgate.@app_control[-1].app=$1"
+    run uci set "nextgate.@app_control[-1].group=all"
+    run uci set "nextgate.@app_control[-1].action=ratelimit"
+    run uci set "nextgate.@app_control[-1].enabled=1"
+    run uci set "nextgate.@app_control[-1].priority=$2"
+    run uci set "nextgate.@app_control[-1].rate_id=$3"
+    run uci set "nextgate.@app_control[-1].rate_up_id=$4"
+    run uci set "nextgate.@app_control[-1].smart=$QOSAPP_MARK"
+    echo "  + $1  优先级=$2  档位=$3/$4"
+}
+
+echo "应用规则："
+for a in 王者荣耀 和平精英 原神 英雄联盟; do
+    add_rule "$a" 0 4 4
+done
+for a in 哔哩哔哩 抖音 爱奇艺 腾讯视频 优酷; do
+    add_rule "$a" 5 2 2
+done
+for a in 迅雷 BitTorrent qBittorrent; do
+    add_rule "$a" 7 1 1
+done
+
+run uci commit nextgate
+echo "已提交。数据面会在 10 秒内自动应用（配置变更监听）。"

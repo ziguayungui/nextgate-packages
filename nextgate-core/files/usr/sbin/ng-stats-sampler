@@ -1,0 +1,37 @@
+#!/bin/sh
+# ng-stats-sampler —— C3 设备侧周期采集：把 datapath 计数追加到按天 TSV。
+# 由 procd 服务 ng-stats-sampler 拉起；纯本地、无外部依赖（jsonfilter+ubus）。
+#
+# 2026-11-28 修：原先用一条 jsonfilter 带 10 个 -e，遇到**任一键缺失**
+# 就截断（实测 `v6` 实为 `v6_pkts`），TSV 少列且位置错，解析端读出垃圾。
+# 现在逐键取值、缺失补 0，列数恒定。
+DIR=/usr/data/nextgate/stats
+RETAIN=${NG_STATS_RETAIN:-7}
+INT=${NG_STATS_INT:-60}
+mkdir -p "$DIR" 2>/dev/null
+# 列定义：**顺序即列序**，读端（diag.c 的 NG_HIST_COLS）依赖它。
+# ★ 2026-12-09（V3-05 续）：追加 5 个拦截来源列，10 → 15 列。
+#   blocked_src.* 在 ubus 里是嵌套子表，jsonfilter 路径可直接带点号。
+#   老文件仍是 10 列：读端按首行列数自适应，并把该窗口标记为
+#   blocked_src_available=0 —— "历史没有归因" ≠ "归因确实是 0"。
+KEYS="pkts_total marks_set pkts_blocked app_verdict_hit app_route lb_hit ratelimit_pass ratelimit_drop v6_pkts v6_uncovered blocked_src.sni blocked_src.endpoint blocked_src.app_verdict blocked_src.verdict blocked_src.ratelimit"
+while :; do
+	ts=$(date +%s)
+	day=$(date +%Y-%m-%d)
+	S=$(ubus call nextgate.datapath status 2>/dev/null)
+	vals=""
+	for k in $KEYS; do
+		v=$(printf '%s' "$S" | jsonfilter -e "@.stats.$k" 2>/dev/null)
+		[ -z "$v" ] && v=0
+		vals="${vals}${v}	"
+	done
+	printf '%s	%s\n' "$ts" "$vals" >> "$DIR/$day.tsv"
+	ls "$DIR"/*.tsv 2>/dev/null | sort | head -n -"$RETAIN" | while read -r _f; do rm -f "$_f"; done
+
+	# 拦截计数持久化（今日/累计）—— 2026-12-10
+	# 与 TSV 采集同一节拍，避免"曲线有数据但今日计数没动"的口径不一致。
+	# 失败不影响 TSV（持久化是增强，不是主链路）。
+	ng-blockstats accumulate >/dev/null 2>&1 || true
+
+	sleep "$INT"
+done
