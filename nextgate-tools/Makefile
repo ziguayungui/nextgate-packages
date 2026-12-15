@@ -6,7 +6,7 @@ include $(TOPDIR)/rules.mk
 
 PKG_NAME:=nextgate-tools
 PKG_VERSION:=0.1.1
-PKG_RELEASE:=4
+PKG_RELEASE:=7
 PKG_BUILD_DIR:=$(BUILD_DIR)/$(PKG_NAME)-$(PKG_VERSION)
 PKGARCH:=x86_64
 PKG_MAINTAINER:=NextGate <dev@nextgate.local>

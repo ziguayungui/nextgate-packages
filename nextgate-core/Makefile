@@ -6,10 +6,10 @@ include $(TOPDIR)/rules.mk
 
 PKG_NAME:=nextgate-core
 PKG_VERSION:=0.1.1
-PKG_RELEASE:=4
-PKG_SOURCE:=nextgate-core-0.1.1-r4-x86_64-bin.tar.gz
-PKG_SOURCE_URL:=https://github.com/ziguayungui/nextgate-packages/releases/download/v0.1.1-r4
-PKG_HASH:=ef8e3ec77f496c76289d591064975ce5b30735903ee45c1f3b7d7cd2683de29e
+PKG_RELEASE:=7
+PKG_SOURCE:=nextgate-core-0.1.1-r7-x86_64-bin.tar.gz
+PKG_SOURCE_URL:=https://github.com/ziguayungui/nextgate-packages/releases/download/v0.1.1-r7
+PKG_HASH:=3dc2e80d897d2f728f18b742d7190023677e01817fc7452286e0adbc3450ad97
 PKG_BUILD_DIR:=$(BUILD_DIR)/$(PKG_NAME)-$(PKG_VERSION)
 PKGARCH:=x86_64
 PKG_MAINTAINER:=NextGate <dev@nextgate.local>

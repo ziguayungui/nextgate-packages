@@ -17,13 +17,13 @@ make menuconfig   # Network → nextgate-core / nextgate-tools; LuCI → 3. Appl
 ### 2) 装到已发布固件（apk 仓库）
 
 ```sh
-wget -O /etc/apk/keys/nextgate.pem https://github.com/ziguayungui/nextgate-packages/releases/download/v0.1.1-r4/public-key.pem
-echo "https://github.com/ziguayungui/nextgate-packages/releases/download/v0.1.1-r4/packages.adb" > /etc/apk/repositories.d/nextgate.list
+wget -O /etc/apk/keys/nextgate.pem https://github.com/ziguayungui/nextgate-packages/releases/download/v0.1.1-r7/public-key.pem
+echo "https://github.com/ziguayungui/nextgate-packages/releases/download/v0.1.1-r7/packages.adb" > /etc/apk/repositories.d/nextgate.list
 apk update && apk add nextgate-core nextgate-tools luci-app-nextgate
 ```
 
 ## 版本 / 支持范围
-- 版本：**0.1.1-r4**（对应 NextGate 同一版本）
+- 版本：**0.1.1-r7**（对应 NextGate 同一版本）
 - 发行线：OpenWrt 25.12 / x86_64 musl（二进制由该线 SDK 编译）
 - 我们不发布 kmod；`kmod-sched-*` 等由你的源码树按你的内核编译
 
